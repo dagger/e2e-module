@@ -23,7 +23,9 @@ for (const port of list(app)) {
   if (port > 0 && !routes.has(port)) routes.set(port, servicePorts[0]);
 }
 
-const listeners = [...routes].flatMap(([port, to]) => ['127.0.0.1', '::1'].map((address) => ({ address, port, to })));
+const listeners = [...routes].flatMap(([port, to]) =>
+  ['127.0.0.1', '::1'].map((address) => ({ address, port, to })),
+);
 let pending = listeners.length;
 const settle = () => {
   pending--;
@@ -39,7 +41,8 @@ for (const { address, port, to } of listeners) {
       client.on('error', () => upstream.destroy());
     })
     .on('error', (error) => {
-      if (address === '127.0.0.1') console.error(`dagger: cannot forward ${address}:${port} to the service: ${error.message}`);
+      if (address === '127.0.0.1')
+        console.error(`dagger: cannot forward ${address}:${port} to the service: ${error.message}`);
       settle();
     })
     .listen(port, address, settle);

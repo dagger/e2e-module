@@ -1,0 +1,28 @@
+{
+  "files": {
+    "includes": [
+      "helpers/**/*.mjs",
+      "model/**/*.mjs",
+      "reporter/**/*.mjs",
+      "scan/**/*.mjs",
+      "fixtures/**/*.mjs",
+      "!**/node_modules"
+    ]
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "recommended": true
+    }
+  },
+  "formatter": {
+    "lineWidth": 100,
+    "indentStyle": "space",
+    "indentWidth": 2
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single"
+    }
+  }
+}

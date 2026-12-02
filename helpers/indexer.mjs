@@ -118,7 +118,10 @@ if (!selectionPath || !outDir) {
 }
 const selection = JSON.parse(fs.readFileSync(selectionPath, 'utf8'));
 const verdicts = new Map(
-  selection.files.map((file) => [file, { failures: [], unverified: [], ran: false, leftOut: false }]),
+  selection.files.map((file) => [
+    file,
+    { failures: [], unverified: [], ran: false, leftOut: false },
+  ]),
 );
 const runFailures = [];
 
@@ -146,7 +149,9 @@ for (const dir of selection.runs) {
       attributed++;
       // A setup test of an unselected file runs for the files that depend on
       // it, which are then skipped as setup-failed: they report it.
-      (result.kind === 'setup' ? setups : outside).push(`${result.file}: ${describeFailure(run, result)}`);
+      (result.kind === 'setup' ? setups : outside).push(
+        `${result.file}: ${describeFailure(run, result)}`,
+      );
       continue;
     }
     if (result.selected === false) {
@@ -184,9 +189,13 @@ for (const dir of selection.runs) {
   }
 
   if (general.length > 0) {
-    runFailures.push(withLog(`e2e failed outside any test file (${exitText}):\n${general.join('\n')}`));
+    runFailures.push(
+      withLog(`e2e failed outside any test file (${exitText}):\n${general.join('\n')}`),
+    );
   } else if (outside.length > 0) {
-    runFailures.push(`failures outside the selected test files (${exitText}):\n${outside.join('\n')}`);
+    runFailures.push(
+      `failures outside the selected test files (${exitText}):\n${outside.join('\n')}`,
+    );
   } else if (exit !== 0 && attributed === 0) {
     runFailures.push(withLog(`e2e run failed (${exitText}) with no failing test`));
   }

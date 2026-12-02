@@ -6,7 +6,7 @@ what it needs from your project: the config, the toolchain, the browsers and
 the test files. Every test file is a check, and every test shows up in the
 TUI and Dagger Cloud.
 
-Requires Dagger v1.0.0-beta.30 or later. Tested on v1.0.0-beta.31, with e2e
+Requires Dagger v1.0.0-beta.30 or later. Tested on beta.30 and beta.31, with e2e
 0.24.0 and 0.26.1.
 
 ## Usage
@@ -47,23 +47,32 @@ Other functions, on `dagger api call e2e project --path=apps/web`:
 | Install root | The nearest pnpm, npm, Yarn or Bun workspace root, else lockfile, else `package.json` |
 | Package manager | `packageManager` in the install root's `package.json`, else its lockfile, else npm. Yarn Plug'n'Play works |
 | Install inputs | Manifests, lockfiles, and what the install copies: `file:`, `link:` and injected packages. The whole source when an install script may read it, or with `injectWorkspacePackages` |
-| Node version | `.nvmrc`, `.node-version`, `.tool-versions` or Volta, else 24 |
+| Node version | `.nvmrc`, `.node-version`, `.tool-versions` or Volta, else the module's own |
 | Browsers | What `e2e doctor` says the targets need |
 | Targets | All a Linux container can run: those on a local simulator, emulator, desktop or Electron are left out, and named in the run's output. Hosted devices and browsers run |
 | App | Per target: the wired service, `app.command`, or a deployed URL |
 | Replay cache | `cache.dir`, when committed |
 | Reporters | The config's |
 
-The config is not parsed for any of this but the test files: e2e loads it in
-the test container, so conditions, imports and environment variables count.
+All but the test files come from e2e loading the config in the test container,
+so conditions, imports and environment variables count.
 
 ### Test files
 
 Keys are the files `tests` selects, by e2e's glob rules (`!` exclusions and
-dot directories included). When the config's text settles `tests`, listing
-runs no container. Otherwise (a spread, an import, a computed value), `e2e
-list` answers in the project's container, which the first listing installs.
-It is never guessed, since a wrong guess would leave tests out. Files git
+dot directories included). Listing installs nothing and runs nothing of the
+project:
+
+- `tests` is read from the config's text when that settles it, which runs no
+  container;
+- otherwise a pinned container evaluates the config's syntax: constants,
+  spreads, conditions, `process.env` (as the `environment` setting has it) and
+  relative imports;
+- when neither tells, such as for a preset from a package, every file named
+  `*.e2e.{ts,mts,tsx,js,mjs,jsx}` is a key.
+
+e2e has the last word. A key it does not run fails as *did not run*, and a
+failure in a file that is no key fails the project's other checks. Files git
 ignores, and empty ones, are not keys.
 
 ### The wired service
@@ -83,7 +92,11 @@ run (or one per shard), and an indexer attributes its `report.json`:
 - a file whose tests were skipped because something they needed failed (a
   setup test, a hook, a run limit) fails as *not verified*;
 - a failure with no file to blame fails every file that did not fail itself;
-- a file whose every test the `args` filter out passes.
+- a file whose every test the `args` filter out passes;
+- a key e2e reports no test from fails as *did not run*;
+- a file that does not load stops e2e, so it fails every file of its run.
+
+The shared run's logs and spans are on whichever check started it.
 
 Runs use e2e's CI mode: one retry, one worker, a read-only replay cache, no
 `.only`. Raise what you need with `args`. As with any Dagger function, an
@@ -195,7 +208,23 @@ cannot run, and `--changed-since`.
 
 ## Development
 
-`dagger check` runs the module against `fixtures/`, with a fake model. Format
-with `dang fmt -w main.dang .dagger/modules/e2e-dev/main.dang` (Dang v2.5 or
-later). Files under
-`fixtures/*/server.mjs` are copies of `fixtures/server/server.mjs`.
+`dagger check` runs the suite in `.dagger/modules/e2e-dev`, on `fixtures/`, with
+a fake model:
+
+- `selected-*` checks run the real `dagger check` on fixture workspaces, since
+  only the CLI applies a selection: which files run, that a project's checks
+  share one run, what each failure is attributed to, and that listing installs
+  nothing;
+- `telemetry` checks compare the whole span tree a run exports;
+- the rest cover discovery, package managers, settings, services, shards,
+  snapshots, the replay cache, and the oldest supported e2e.
+
+The [biome](https://docs.dagger.io/reference/modules/js/biome) module checks the
+JavaScript; `npx biome check --write` fixes it. Format Dang with `dang fmt -w
+main.dang .dagger/modules/e2e-dev/main.dang` (Dang v2.5 or later).
+`fixtures/*/server.mjs` are copies of
+`fixtures/server/server.mjs`.
+
+## License
+
+[Apache-2.0](LICENSE)

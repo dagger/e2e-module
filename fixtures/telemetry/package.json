@@ -1,0 +1,6 @@
+{
+  "name": "fixture-telemetry",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "e2e": "0.26.1" }
+}

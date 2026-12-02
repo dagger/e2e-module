@@ -5,20 +5,31 @@ import http from 'node:http';
 http
   .createServer((req, res) => {
     let body = '';
-    req.on('data', (chunk) => (body += chunk));
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
     req.on('end', () => {
       if (!req.url.endsWith('/chat/completions')) return res.writeHead(404).end();
-      if (req.headers.authorization !== 'Bearer fixture-key') return res.writeHead(401).end('{"error":{"message":"bad key"}}');
+      if (req.headers.authorization !== 'Bearer fixture-key')
+        return res.writeHead(401).end('{"error":{"message":"bad key"}}');
       const { messages } = JSON.parse(body);
       const acted = messages.some((message) => message.role === 'tool');
-      const button = /#(n\d+) button "Add item"/.exec(JSON.stringify(messages).replaceAll('\\"', '"'))?.[1];
+      const button = /#(n\d+) button "Add item"/.exec(
+        JSON.stringify(messages).replaceAll('\\"', '"'),
+      )?.[1];
       const [name, args] = acted
         ? ['complete_step', { status: 'passed', summary: 'Added an item.' }]
         : ['tap', { target: button }];
       const message = {
         role: 'assistant',
         content: null,
-        tool_calls: [{ id: `call_${Date.now()}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+        tool_calls: [
+          {
+            id: `call_${Date.now()}`,
+            type: 'function',
+            function: { name, arguments: JSON.stringify(args) },
+          },
+        ],
       };
       res.writeHead(200, { 'content-type': 'application/json' }).end(
         JSON.stringify({

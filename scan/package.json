@@ -1,0 +1,10 @@
+{
+  "name": "@dagger.io/e2e-scan",
+  "description": "Reads an e2e config's tests setting from its source, without running it",
+  "private": true,
+  "type": "module",
+  "main": "./scan.mjs",
+  "dependencies": {
+    "acorn": "8.15.0"
+  }
+}

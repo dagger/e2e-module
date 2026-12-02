@@ -24,7 +24,8 @@ import { writeFileSync } from 'node:fs';
 function unrunnable(target) {
   const engine = target.engine;
   // A mobile engine selects devices of its own unless a provider leases them.
-  if (engine?.name === 'mobile' && engine.selectsDevice) return 'needs a local simulator or emulator';
+  if (engine?.name === 'mobile' && engine.selectsDevice)
+    return 'needs a local simulator or emulator';
   if (engine?.name === 'desktop') return 'needs macOS';
   if (engine?.name === 'electron') return 'needs a display server';
   return undefined;
@@ -32,7 +33,12 @@ function unrunnable(target) {
 
 function isLoopback(hostname) {
   const host = hostname.replace(/\.$/, '');
-  return host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || /^127(\.\d{1,3}){3}$/.test(host);
+  return (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '[::1]' ||
+    /^127(\.\d{1,3}){3}$/.test(host)
+  );
 }
 
 /** An app URL as e2e reads it: a missing scheme is http for loopback hosts, else https. */
@@ -66,11 +72,14 @@ function portOf(url) {
 function servedTarget(target, ports) {
   const url = localUrl(target.app);
   if (!url) return target;
-  const { command, readyUrl, ...app } = target.app;
+  const { command: _command, readyUrl: _readyUrl, ...app } = target.app;
   if (portOf(url) !== 0) return { ...target, app };
   const served = new URL(url);
   served.port = String(ports[0]);
-  return { ...target, app: { ...app, url: served.href, identity: app.identity ?? `${url.origin}${url.pathname}` } };
+  return {
+    ...target,
+    app: { ...app, url: served.href, identity: app.identity ?? `${url.origin}${url.pathname}` },
+  };
 }
 
 /**
@@ -82,19 +91,21 @@ function telemetryReporter() {
   let reporter;
   let loading;
   let early = [];
-  const load = () =>
-    (loading ??= import('../reporter/reporter.mjs').then(
-      (module) => {
-        reporter = module.daggerReporter();
-        for (const event of early) reporter.onEvent(event);
-        early = [];
-      },
-      (error) => {
-        console.error(`dagger: no test telemetry: ${error.message}`);
-        reporter = { onEvent() {}, async onRunFinished() {} };
-        early = [];
-      },
-    ));
+  const start = async () => {
+    try {
+      const module = await import('../reporter/reporter.mjs');
+      reporter = module.daggerReporter();
+    } catch (error) {
+      console.error(`dagger: no test telemetry: ${error.message}`);
+      reporter = { onEvent() {}, async onRunFinished() {} };
+    }
+    for (const event of early) reporter.onEvent(event);
+    early = [];
+  };
+  const load = () => {
+    loading ??= start();
+    return loading;
+  };
   return {
     name: 'dagger',
     onEvent(event) {
@@ -148,14 +159,20 @@ function describe(config, kept, ports) {
 
 /** The project's config, as the module runs it. */
 export async function withDagger(config, env = process.env) {
-  if (typeof config !== 'object' || config === null || !Array.isArray(config.targets)) return config; // e2e says what is wrong
+  if (typeof config !== 'object' || config === null || !Array.isArray(config.targets))
+    return config; // e2e says what is wrong
   const ports = (env.DAGGER_E2E_SERVICE_PORTS ?? '').split(',').filter(Boolean).map(Number);
   const explicit = env.DAGGER_E2E_TARGETS === 'explicit';
   const kept = explicit ? config.targets : config.targets.filter((target) => !unrunnable(target));
-  if (env.DAGGER_E2E_INSPECT) writeFileSync(env.DAGGER_E2E_INSPECT, JSON.stringify(describe(config, kept, ports)));
+  if (env.DAGGER_E2E_INSPECT)
+    writeFileSync(env.DAGGER_E2E_INSPECT, JSON.stringify(describe(config, kept, ports)));
   if (kept.length === 0 && config.targets.length > 0) {
-    const reasons = config.targets.map((target) => `${target.name ?? target.engine?.platform} ${unrunnable(target)}`);
-    throw new Error(`no target of this project runs in a Linux container (${reasons.join('; ')}); select some with the module's targets setting to run them anyway`);
+    const reasons = config.targets.map(
+      (target) => `${target.name ?? target.engine?.platform} ${unrunnable(target)}`,
+    );
+    throw new Error(
+      `no target of this project runs in a Linux container (${reasons.join('; ')}); select some with the module's targets setting to run them anyway`,
+    );
   }
   const agents = await agentsOf(config, env);
   return {

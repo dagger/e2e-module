@@ -1,0 +1,7 @@
+{
+  "name": "e2e-module",
+  "private": true,
+  "devDependencies": {
+    "@biomejs/biome": "2.3.7"
+  }
+}

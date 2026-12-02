@@ -60,16 +60,15 @@ function endOf(startedAt, durationMs) {
 
 /**
  * The describe titles and test title of a test id, for an e2e without the
- * `collected` event, which names them. Ids are
- * `<file>::<title>::...` with each title percent-encoded, so a `::` inside a
- * title never splits it. Falls back to the title alone.
+ * `collected` event, which names them. Ids are `<file>::<title>::...` with
+ * each title percent-encoded, so a `::` inside a title never splits it. Falls
+ * back to the title e2e shows, which joins them.
  */
 function titlesOf(testId, file, title) {
   const prefix = `${file}::`;
   if (!testId.startsWith(prefix)) return [title];
   try {
-    const titles = testId.slice(prefix.length).split('::').map(decodeURIComponent);
-    return titles.length > 0 && titles.at(-1) === title ? titles : [title];
+    return testId.slice(prefix.length).split('::').map(decodeURIComponent);
   } catch {
     return [title];
   }
@@ -129,7 +128,7 @@ class DaggerReporter {
       test.span.setAttribute(ATTR_TEST_CASE_RESULT_STATUS, 'fail');
       test.span.setStatus({ code: SpanStatusCode.ERROR, message: 'test did not finish' });
       test.span.end();
-      test.suites.forEach((suite) => (suite.failed = true));
+      for (const suite of test.suites) suite.failed = true;
     }
     this.tests.clear();
     for (const suite of this.suites.values()) this.endSuite(suite, suite.fileKey !== undefined);
@@ -181,7 +180,8 @@ class DaggerReporter {
     const key = this.runKey(target, { testId, agent, repeat });
     if (this.tests.has(key)) return this.tests.get(key);
 
-    const titles = this.titlePaths.get(JSON.stringify([target, testId])) ?? titlesOf(testId, file, title);
+    const titles =
+      this.titlePaths.get(JSON.stringify([target, testId])) ?? titlesOf(testId, file, title);
     const suites = this.suiteChain(target, file, titles.slice(0, -1), at);
     const parent = suites.at(-1).ctx;
     const variant = `${this.multiAgent ? ` [${agent}]` : ''}${repeat > 0 ? ` (repeat ${repeat})` : ''}`;
@@ -198,7 +198,12 @@ class DaggerReporter {
       },
       parent,
     );
-    const test = { span, ctx: trace.setSpan(parent, span), suites, fileKey: JSON.stringify([target, file]) };
+    const test = {
+      span,
+      ctx: trace.setSpan(parent, span),
+      suites,
+      fileKey: JSON.stringify([target, file]),
+    };
     this.tests.set(key, test);
     return test;
   }
@@ -217,7 +222,10 @@ class DaggerReporter {
         // status a span ever had, and in_progress outranks success.
         const span = this.tracer.startSpan(
           title,
-          { attributes: { [ATTR_UI_BOUNDARY]: true, [ATTR_TEST_SUITE_NAME]: names.join('::') }, startTime: at },
+          {
+            attributes: { [ATTR_UI_BOUNDARY]: true, [ATTR_TEST_SUITE_NAME]: names.join('::') },
+            startTime: at,
+          },
           parent,
         );
         // A target's suite spans its files, so it ends with the run.
@@ -254,7 +262,7 @@ class DaggerReporter {
 
     const status = caseStatus(result.status);
     const attempts = this.attemptsOf(result);
-    attempts.forEach((attempt, index) => this.recordAttempt(test, attempt, index));
+    for (const [index, attempt] of attempts.entries()) this.recordAttempt(test, attempt, index);
 
     const last = attempts.at(-1);
     const end = last ? endOf(last.startedAt, last.durationMs) : at;
@@ -288,7 +296,8 @@ class DaggerReporter {
 
   /** A result's attempts; a serial member's are its part of its group's. */
   attemptsOf(result) {
-    const group = result.serialGroupId === undefined ? undefined : this.serialGroups.get(result.serialGroupId);
+    const group =
+      result.serialGroupId === undefined ? undefined : this.serialGroups.get(result.serialGroupId);
     if (!group) return result.attempts ?? [];
     return group.attempts
       .filter((attempt) => !attempt.cutRetry)
@@ -315,7 +324,10 @@ class DaggerReporter {
       const parent = steps.get(step.parent) ?? ctx;
       const stepSpan = this.tracer.startSpan(
         stepName(step),
-        { attributes: { [ATTR_STEP_KIND]: step.kind, [ATTR_STEP_API]: step.api }, startTime: date(step.startedAt) },
+        {
+          attributes: { [ATTR_STEP_KIND]: step.kind, [ATTR_STEP_API]: step.api },
+          startTime: date(step.startedAt),
+        },
         parent,
       );
       steps.set(step.index, trace.setSpan(parent, stepSpan));
@@ -368,7 +380,9 @@ class DaggerReporter {
         severityNumber: stream === 'stderr' ? SeverityNumber.ERROR : SeverityNumber.INFO,
         severityText: stream === 'stderr' ? 'ERROR' : 'INFO',
         body,
-        attributes: { [STDIO_STREAM_ATTR]: stream === 'stderr' ? STDIO_STREAM_STDERR : STDIO_STREAM_STDOUT },
+        attributes: {
+          [STDIO_STREAM_ATTR]: stream === 'stderr' ? STDIO_STREAM_STDERR : STDIO_STREAM_STDOUT,
+        },
         context: ctx,
       });
     } catch {

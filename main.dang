@@ -11,8 +11,13 @@ let configNames: [String!]! = [
 # e2e's default `tests`.
 let defaultTests: [String!]! = ["tests/**/*.e2e.ts"]
 
-# A pinned Node image: it installs the runtime library and runs the indexer.
-let toolImage = "docker.io/library/node:24-alpine"
+# A pinned Node image: it installs the runtime library, and runs the scan and
+# the indexer.
+let toolImage = "docker.io/library/node:24.23.0-alpine@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c"
+
+# The Node and Bun versions of projects that pin none.
+let defaultNode = "24.23.0"
+let defaultBun = "1.4.5"
 
 # Where a run keeps e2e's output, exit status and log.
 let resultsDir = "/tmp/dagger-e2e"
@@ -273,10 +278,10 @@ let stringsValue(text: String!): [String!] {
   if (values.length == 0 or values.contains("")) { null } else { values }
 }
 
-# The `tests` a config sets, read from its text: null unless the text settles
-# it, in which case e2e is asked instead. Never a guess, since a wrong answer
-# would leave tests out: the default export must be one object literal (or a
-# const that is), with no spread, quoted or computed key that could set `tests`.
+# The `tests` a config sets, read from its text, which runs no container: null
+# unless the text settles it. The default export must be one object literal
+# (or a const that is), with no spread, quoted or computed key that could set
+# `tests`; the scan reads the rest.
 let staticTests(config: String!): [String!] {
   let source = ascii(config)
   let masked = mask(source)
@@ -448,7 +453,7 @@ type E2e {
     serviceHostname: String! = "app",
     """
     Image to run tests in. Empty (default) derives node:<version>-bookworm
-    from the project's Node version file, else node:24-bookworm.
+    from the project's Node version file, else the module's own version.
     """
     baseImageAddress: String! = "",
     """
@@ -611,28 +616,31 @@ type E2e {
     E2eProject(path: path, tool: self)
   }
 
-  # The reporter and model packages, installed with their runtime
-  # dependencies only, and the helpers a run uses. Built in a pinned image, so
-  # it does not depend on the project's container.
-  let library: Directory! {
-    let node = container.from(toolImage).withMountedCache("/root/.npm", cacheVolume("e2e-library-npm"))
-    let installed = ["reporter", "model"].reduce(directory) { acc, name =>
-      acc.withDirectory(
-        name,
-        node
-          .withDirectory(
-            "/lib",
-            currentModule.source.directory(name).filter(exclude: ["node_modules"]),
-          )
-          .withWorkdir("/lib")
-          .withExec(["npm", "ci", "--omit=dev", "--no-audit", "--no-fund"])
-          .directory("/lib"),
+  # One of this module's npm packages, installed with its runtime dependencies
+  # only. Built in a pinned image, so it does not depend on the project's
+  # container.
+  let package(name: String!): Directory! {
+    container
+      .from(toolImage)
+      .withMountedCache("/root/.npm", cacheVolume("e2e-library-npm"))
+      .withDirectory(
+        "/lib",
+        currentModule.source.directory(name).filter(exclude: ["node_modules"]),
       )
-    }
-    installed.withDirectory(
-      "helpers",
-      currentModule.source.directory("helpers").filter(exclude: ["indexer.mjs"]),
-    )
+      .withWorkdir("/lib")
+      .withExec(["npm", "ci", "--omit=dev", "--no-audit", "--no-fund"])
+      .directory("/lib")
+  }
+
+  # What runs use: the reporter and model packages, and the helpers.
+  let library: Directory! {
+    directory
+      .withDirectory("reporter", package("reporter"))
+      .withDirectory("model", package("model"))
+      .withDirectory(
+        "helpers",
+        currentModule.source.directory("helpers").filter(exclude: ["indexer.mjs"]),
+      )
   }
 
   # The indexer, kept out of library so changing it doesn't re-run the tests.
@@ -855,8 +863,8 @@ type E2eProject {
 
   """
   The Node version tests run with: the nearest .nvmrc, .node-version,
-  .tool-versions or Volta pin at or above the project, else 24, which e2e's CI
-  templates use. Aliases such as lts/* read as 24.
+  .tool-versions or Volta pin at or above the project, else the module's own.
+  An alias such as lts/* is no pin.
   """
   nodeVersion(ws: Workspace!): String! {
     let read(name: String!, pattern: String!): String! {
@@ -873,7 +881,7 @@ type E2eProject {
       read(".tool-versions", `(?m)^nodejs\s+` + version + `\s*$`),
       read("package.json", `"volta"\s*:\s*\{[^}]*"node"\s*:\s*"` + version + `"`),
     ].filter { v => v != "" }
-    found[0] ?? "24"
+    found[0] ?? defaultNode
   }
 
   """
@@ -1092,7 +1100,7 @@ type E2eProject {
       ])
     } else if (pm == "bun") {
       let pinned = pinnedManager(ws)
-      let version = if (pinned.name == "bun") { pinned.version } else { "1" }
+      let version = if (pinned.name == "bun") { pinned.version } else { defaultBun }
       ctr.withFile(
         "/usr/local/bin/bun",
         container.from(`docker.io/oven/bun:${version}`).file("/usr/local/bin/bun"),
@@ -1504,49 +1512,94 @@ type E2eProject {
     E2eTestFiles(files: testFiles(ws), project: self)
   }
 
-  # Test files come from one ripgrep search of the project, filtered by the
-  # config's `tests`, so listing runs no container. When the config's text
-  # does not settle `tests`, e2e lists them in the project's container.
-  # Search lists only files with content. Keys are byte-ordered, so they are
-  # stable.
-  let testFiles(ws: Workspace!): [String!]! {
-    let globs = staticTests(text(ws, configFile(ws)))
-    if (globs == null) {
-      return sorted(listedFiles(ws).uniq)
+  # The relative imports of a script, as the workspace files they name.
+  let relativeImports(ws: Workspace!, file: String!): [String!]! {
+    let source = uncomment(ascii(text(ws, file)))
+    source
+      .matchAll(`(?:\bfrom|\bimport)\s*['"](\.{1,2}/[^'"]+)['"]`)
+      .map { m =>
+        let base = rootPath(dirOf("/" + file), m.captures[0] ?? ".")
+        # TypeScript's spelling: "./base.js" names base.ts.
+        let typed = [".js", ".mjs", ".jsx"].filter { ext => base.hasSuffix(ext) }.map { ext =>
+          base.trimSuffix(ext) + ext.replace("j", "t")
+        }
+        let names = [base] + typed + [".ts", ".mts", ".tsx", ".js", ".mjs", ".jsx"].map { ext => base + ext }
+          + [".ts", ".mts", ".js", ".mjs"].map { ext => base + "/index" + ext }
+        names.filter { name =>
+          name.containsMatch(`\.[cm]?[jt]sx?$`) and text(ws, name) != ""
+        }[0] ?? ""
+      }
+      .filter { name => name != "" }
+  }
+
+  # Files and everything they import by relative path, a few hops deep.
+  let withImports(ws: Workspace!, files: [String!]!, hops: Int!): [String!]! {
+    let empty: [String!]! = []
+    let found = files.map { f => relativeImports(ws, f) }.reduce(files) { acc, list => acc + list }.uniq
+    if (hops == 0 or found.length == files.length) { files } else {
+      withImports(ws, found, hops - 1)
     }
+  }
+
+  # The config's `tests` as a scan of its syntax evaluates it, with the
+  # environment the test container gets, or null when that does not tell
+  # either. The scan reads the config's source and nothing else: no
+  # dependency is installed and nothing of the project runs.
+  let scannedTests(ws: Workspace!): [String!] {
+    let config = configFile(ws)
+    let sources = withImports(ws, [config], 4).reduce(directory) { acc, file =>
+      acc.withNewFile(file, text(ws, file))
+    }
+    let env = (["CI=true"] + tool.environment).map { pair =>
+      let key = pair.replaceMatches(`(?s)=.*$`, with: "")
+      {{key, value: pair.trimPrefix(key + "=")}}
+    }
+    let json = "{" + env.map { v => JSON.encode(v.key) + ":" + JSON.encode(v.value) }.join(",") + "}"
+    let out = container
+      .from(toolImage)
+      .withDirectory("/scan", tool.package("scan"))
+      .withDirectory("/src", sources)
+      .withExec(["node", "--no-warnings", "/scan/scan.mjs", "/src", config, json])
+      .stdout
+    (JSON.decode(out) :: {{tests: [String!]}}!).tests
+  }
+
+  # A config's `tests`, or, when its source does not tell, every file named
+  # like a test. What e2e makes of it has the last word: a key it does not run
+  # fails as not run, and a failure in a file that is no key fails the others.
+  let testGlobs(ws: Workspace!): [String!]! {
+    let globs = staticTests(text(ws, configFile(ws))) ?? scannedTests(ws)
+    if (globs == null or globs.any { g => globRegex(g.trimPrefix("!")) == null }) {
+      ["ts", "mts", "tsx", "js", "mjs", "jsx"].map { ext => "**/*.e2e." + ext }
+    } else {
+      globs
+    }
+  }
+
+  # Test files come from one ripgrep search of the project, filtered by the
+  # config's `tests`. Search lists only files with content. Keys are
+  # byte-ordered, so they are stable.
+  let testFiles(ws: Workspace!): [String!]! {
+    let globs = testGlobs(ws)
     let names = globs.filter { g => g.hasPrefix("!") == false }.map { g =>
       (g.split("/").takeLast(1)[0] ?? "*").replace("**", "*")
     }.uniq
-    let found = ws
-      .search(
-        paths: [wsPath(path)],
-        globs: names + ["!node_modules", "!.git"],
-        pattern: "",
-        filesOnly: true,
-        skipIgnored: true,
-      ).{{filePath}}
-      .map { result => relPath(path, result.filePath.trimPrefix("/").trimPrefix("./")) }
-    sorted(found.filter { file => isTest(globs, file) }.uniq)
-  }
-
-  # The test files e2e itself selects.
-  let listedFiles(ws: Workspace!): [String!]! {
-    let script = [
-      binFunction(ws, "e2e", "e2e", "e2e"),
-      `e2e list --reporter json --pass-with-no-tests --config ${wrapperConfig(ws).name} "$@" >/tmp/list.json`,
-    ].join("\n")
-    let ran = sourced(ws, installed(ws), true).withExec(
-      ["sh", "-c", script, "e2e"] + targetFlags,
-      expect: ReturnType.ANY,
-    )
-    if (ran.exitCode != 0) {
-      raise "e2e list failed in " + path + " (exit " + toString(ran.exitCode) + "):\n" + tail(
-        ran.stderr,
-        15,
-      )
+    let found = {
+      ws
+        .search(
+          paths: [wsPath(path)],
+          globs: names + ["!node_modules", "!.git"],
+          pattern: "",
+          filesOnly: true,
+          skipIgnored: true,
+        ).{{filePath}}
+        .map { result =>
+          relPath(path, result.filePath.trimPrefix("/").trimPrefix("./"))
+        }
+    } rescue {
+      err: Error! => [] :: [String!]!
     }
-    let listed = JSON.decode(ran.file("/tmp/list.json").contents) :: {{pairs: [{{file: String!}}!]!}}!
-    listed.pairs.map { pair => pair.file }
+    sorted(found.filter { file => isTest(globs, file) }.uniq)
   }
 }
 

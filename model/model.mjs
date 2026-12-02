@@ -23,16 +23,32 @@ import { createOpenRouter } from '@openrouter/ai-sdk-provider';
 import { createGateway } from 'ai';
 
 const PROVIDERS = {
-  vercel: { env: 'AI_GATEWAY_API_KEY', defaultModel: 'openai/gpt-6-luna-fast', create: (apiKey) => createGateway({ apiKey }) },
-  openrouter: { env: 'OPENROUTER_API_KEY', defaultModel: 'openai/gpt-6-luna-fast', create: (apiKey) => createOpenRouter({ apiKey }) },
+  vercel: {
+    env: 'AI_GATEWAY_API_KEY',
+    defaultModel: 'openai/gpt-6-luna-fast',
+    create: (apiKey) => createGateway({ apiKey }),
+  },
+  openrouter: {
+    env: 'OPENROUTER_API_KEY',
+    defaultModel: 'openai/gpt-6-luna-fast',
+    create: (apiKey) => createOpenRouter({ apiKey }),
+  },
   openai: { env: 'OPENAI_API_KEY', create: (apiKey) => createOpenAI({ apiKey }) },
   anthropic: { env: 'ANTHROPIC_API_KEY', create: (apiKey) => createAnthropic({ apiKey }) },
-  google: { env: 'GOOGLE_GENERATIVE_AI_API_KEY', create: (apiKey) => createGoogleGenerativeAI({ apiKey }) },
+  google: {
+    env: 'GOOGLE_GENERATIVE_AI_API_KEY',
+    create: (apiKey) => createGoogleGenerativeAI({ apiKey }),
+  },
   xai: { env: 'XAI_API_KEY', create: (apiKey) => createXai({ apiKey }) },
   'openai-compatible': {
     create: (apiKey, env) => {
-      if (!env.E2E_MODEL_ENDPOINT) throw new Error('E2E_MODEL_PROVIDER=openai-compatible needs E2E_MODEL_ENDPOINT');
-      return createOpenAICompatible({ name: 'openai-compatible', baseURL: env.E2E_MODEL_ENDPOINT, apiKey }).chatModel;
+      if (!env.E2E_MODEL_ENDPOINT)
+        throw new Error('E2E_MODEL_PROVIDER=openai-compatible needs E2E_MODEL_ENDPOINT');
+      return createOpenAICompatible({
+        name: 'openai-compatible',
+        baseURL: env.E2E_MODEL_ENDPOINT,
+        apiKey,
+      }).chatModel;
     },
   },
 };
@@ -43,7 +59,9 @@ export function modelFromEnv(env = process.env) {
   if (!name) return undefined;
   const provider = PROVIDERS[name];
   if (!provider) {
-    throw new Error(`unknown E2E_MODEL_PROVIDER ${name}: use one of ${Object.keys(PROVIDERS).join(', ')}`);
+    throw new Error(
+      `unknown E2E_MODEL_PROVIDER ${name}: use one of ${Object.keys(PROVIDERS).join(', ')}`,
+    );
   }
   const apiKey = env.E2E_MODEL_API_KEY || undefined;
   if (apiKey && provider.env && !env[provider.env]) env[provider.env] = apiKey;

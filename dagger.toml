@@ -1,2 +1,5 @@
 [modules.e2e-dev]
 source = ".dagger/modules/e2e-dev"
+
+[modules.biomejs]
+source = "dagger.io/js/biome"

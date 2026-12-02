@@ -107,26 +107,70 @@ type E2eDev {
   }
 
   """
-  A config whose text does not settle `tests` is never guessed at: e2e is
-  asked, which here fails since the project does not depend on it.
+  What a config's text does not settle, its syntax does, imports included,
+  and what neither tells falls back to the files named like tests.
   """
-  dynamicTestsCheck: Void @check {
-    [
-      "export default { ...base, targets: [] };",
-      "export default { tests: process.env.TESTS ?? 'tests/**/*.e2e.ts' };",
-      "export default { 'tests': 'specs/*.spec.ts' };",
-      "export default { ['te' + 'sts']: 'specs/*.spec.ts' };",
-      "export default { tests };",
-      "export default { tests: [...more, 'tests/*.ts'] };",
-      "const c = { targets: [] };\nc.tests = 'specs/*.spec.ts';\nexport default c;",
-      "export { default } from '../base.ts';",
-      "export default makeConfig();",
-    ].each { config =>
-      let keys = { keysOf(config) } rescue {
-        err: Error! => "asked: " + err.message
-      }
-      assert(keys.hasPrefix("asked: "), "guessed the test files of " + config + ": " + keys)
+  scannedTestsCheck: Void @check {
+    let all = "tests/a.e2e.ts,tests/deep/b.e2e.ts,tests/wip/c.e2e.ts"
+    let specs = "specs/ab.spec.ts,specs/f.spec.ts"
+    let shared = "export const base = { tests: ['specs/*.spec.ts'] };\nexport default base;\n"
+    let keys(config: String!, environment: [String!]! = []): String! {
+      let ws = synthetic(config).withNewFile("shared/base.ts", shared).withNewFile(
+        "shared/index.ts",
+        "export * from './base.ts';\nexport { base as again } from './base.js';\n",
+      )
+      e2e(environment: environment).projects(ws).get(key: "p").tests(ws).keys.join(",")
     }
+    let cases = [
+      {{
+        config: "import { base } from '../shared/base.ts';\nexport default { ...base, targets: [] };",
+        keys: specs
+      }},
+
+      {{
+        config: "import { again } from '../shared';\nexport default { ...again };",
+        keys: specs
+      }},
+
+      {{config: "export { default } from '../shared/base.js';", keys: specs}},
+      {{
+        config: "export default { tests: process.env.TESTS ?? 'tests/deep/*.e2e.ts' };",
+        keys: "tests/deep/b.e2e.ts"
+      }},
+
+      {{
+        config: "export default { tests: process.env.CI ? 'specs/*.spec.ts' : 'none' };",
+        keys: specs
+      }},
+
+      {{config: "export default { 'tests': 'specs/*.spec.ts' };", keys: specs}},
+      {{
+        config: "export default { ...(process.env.URL === undefined ? {} : { cache: store() }), targets: [web()] };",
+        keys: all
+      }},
+
+      # Not evaluated, so not guessed at: what is named like a test.
+      {{
+        config: "import preset from 'some-preset';\nexport default { ...preset };",
+        keys: all
+      }},
+
+      {{
+        config: "const c = { tests: 'specs/*.spec.ts' };\nc.tests = other();\nexport default c;",
+        keys: all
+      }},
+
+      {{config: "export default makeConfig();", keys: all}},
+      {{config: "this is {{ not ( javascript", keys: all}},
+      # e2e refuses the glob, which its run then says.
+      {{config: "export default { tests: 'tests/{a,b}.e2e.ts' };", keys: all}},
+    ]
+    cases.each { c =>
+      let got = keys(c.config)
+      assert(got == c.keys, "unexpected test files for " + c.config + ": " + got)
+    }
+    let set = keys("export default { tests: process.env.TESTS ?? 'none' };", environment: ["TESTS=tests/wip/*.e2e.ts"])
+    assert(set == "tests/wip/c.e2e.ts", "the environment setting did not reach the scan: " + set)
     null
   }
 
@@ -137,7 +181,7 @@ type E2eDev {
     let w = root(ws)
     let keys = e2e.projects(w).keys.filter { k => k.hasPrefix("fixtures/") }.join(",")
     assert(
-      keys == "fixtures/agent,fixtures/app-command,fixtures/bun-js,fixtures/failures,fixtures/monorepo/apps/shop/e2e,fixtures/yarn-pnp",
+      keys == "fixtures/agent,fixtures/app-command,fixtures/bun-js,fixtures/failures,fixtures/monorepo/apps/shop/e2e,fixtures/telemetry,fixtures/yarn-pnp",
       "unexpected projects: " + keys,
     )
     let shop = e2e.project(w, "fixtures/monorepo/apps/shop/e2e/specs")
@@ -161,7 +205,7 @@ type E2eDev {
       node(".tool-versions", "python 3.12\nnodejs 24.9.0\n"),
       node("package.json", "{ \"volta\": { \"node\": \"24.8.1\" } }"),
     ].join(" ")
-    assert(versions == "22.22.3 24 26 24.9.0 24.8.1", "unexpected Node versions: " + versions)
+    assert(versions == "22.22.3 24.23.0 26 24.9.0 24.8.1", "unexpected Node versions: " + versions)
 
     let missing = { e2e.project(w, ".").path } rescue {
       err: Error! => err.message
@@ -402,5 +446,578 @@ type E2eDev {
     )
     let updated = w.withChanges(changes)
     e2e.projects(updated).get(key: "fixtures/app-command").test(updated)
+  }
+
+  # Only the unindented CHECKS header counts: nested TESTS summaries count
+  # e2e's tests, not Dagger's checks.
+  let checkSummaryMatches(output: String!, passed: Int!, failed: Int!): Boolean! {
+    let headers = output.split("\n").filter { line => line.hasPrefix("CHECKS ") or line.hasPrefix("== CHECKS ==") }
+    let expected = (if (failed > 0) { ["✘", `${failed}`, "failed"] } else { [] })
+      + (if (passed > 0) { ["✔", `${passed}`, "passed"] } else { [] })
+    let words = (headers[0] ?? "").trimPrefix("== ").trimPrefix("CHECKS").trimPrefix(" ==").trimSpace.split(" ").filter { word =>
+      word != ""
+    }
+    headers.length == 1 and words == expected
+  }
+
+  """
+  The check-summary parser counts only the top-level CHECKS header.
+  """
+  selectedSummaryCheck: Void @check {
+    let nested = "CHECKS  ✘ 4 failed\n  TESTS\n    ✘ 1 failed\n    ✔ 3 passed\n"
+    assert(checkSummaryMatches(nested, 3, 1) == false, "nested test counts hid failed checks")
+    assert(checkSummaryMatches(nested, 0, 4), "zero passing checks were not recognized")
+    assert(
+      checkSummaryMatches("== CHECKS ==  ✘ 1 failed  ✔ 3 passed\n", 3, 1),
+      "the report header was not recognized",
+    )
+    assert(checkSummaryMatches("CHECKS  ✔ 14 passed\n", 4, 0) == false, "accepted a partial count")
+    assert(checkSummaryMatches("  CHECKS  ✔ 4 passed\n", 4, 0) == false, "accepted a nested header")
+    null
+  }
+
+  # Run `dagger check` on a fixture workspace that installs this module, and
+  # return its exit status and output. Selection has to go through the CLI:
+  # direct Dang calls don't apply the engine's filtered collection view. The
+  # engine supplies its matching CLI.
+  let selectedRun(ws: Workspace!, fixture: Directory!, args: [String!]!): Container! {
+    container
+      .from("docker.io/library/alpine:3.23")
+      # Workspace.search runs in the client: BusyBox grep can't serve it.
+      .withExec(["apk", "add", "--no-cache", "ripgrep", "grep"])
+      .withEnvVariable("NO_COLOR", "1")
+      .withDirectory(
+        "/source",
+        ws.directory(
+          "/",
+          include: ["dagger-module.toml", "main.dang", "helpers", "model", "reporter", "scan"],
+          exclude: ["**/node_modules"],
+        ),
+      )
+      .withDirectory("/work", fixture)
+      .withNewFile("/work/.git/HEAD", "ref: refs/heads/main\n")
+      .withNewFile("/work/dagger.toml", "[modules.e2e]\nsource = \"/source\"\n")
+      .withWorkdir("/work")
+      .withExec(
+        ["/dev/.dagger/dagger", "--progress=report", "check", "--generated=false"] + args,
+        expect: ReturnType.ANY,
+        daggerInDaggerNewSession: true,
+      )
+  }
+
+  # Assert a selected run's check totals and that its output holds messages.
+  let selectedCheck(
+    ws: Workspace!,
+    fixture: Directory!,
+    args: [String!]!,
+    passed: Int!,
+    failed: Int! = 0,
+    messages: [String!]! = [],
+  ): String! {
+    let result = selectedRun(ws, fixture, args)
+    let output = result.stdout + result.stderr
+    assert((result.exitCode == 0) == (failed == 0), "unexpected check exit status:\n" + output)
+    assert(checkSummaryMatches(output, passed, failed), "unexpected Dagger check totals:\n" + output)
+    messages.each { message =>
+      assert(output.contains(message), "missing " + message + ":\n" + output)
+    }
+    output
+  }
+
+  let selectionConfig(extra: String!): String! {
+    "export default { retries: 0, targets: [{ name: 'api', platform: 'api' }]" + extra + " };\n"
+  }
+
+  # Two projects, a and b, each with one and two, which pass, and excluded,
+  # which fails if it runs. They have no engine, so they need no browser.
+  let selectionFixture: Directory! {
+    let header = "import { expect, test } from 'e2e';\n"
+    ["a", "b"].reduce(directory) { dir, p =>
+      dir
+        .withNewFile(p + "/package.json", "{ \"name\": \"" + p + "\", \"private\": true, \"type\": \"module\", \"devDependencies\": { \"e2e\": \"0.26.1\" } }\n")
+        .withNewFile(p + "/e2e.config.ts", selectionConfig(""))
+        .withNewFile(p + "/tests/one.e2e.ts", header + "test('one', async () => { expect(1).toBe(1); });\n")
+        .withNewFile(p + "/tests/two.e2e.ts", header + "test('two', async () => { expect(2).toBe(2); });\n")
+        .withNewFile(p + "/tests/excluded.e2e.ts", header + "test('excluded', async () => { throw new Error('excluded test ran'); });\n")
+    }
+  }
+
+  let onlyOneAndTwo: [String!]! {
+    ["--e2e-test-file=tests/one.e2e.ts", "--e2e-test-file=tests/two.e2e.ts"]
+  }
+
+  """
+  Selected files run in every project, and files selected out don't run.
+  """
+  selectedFilesCheck(ws: Workspace!): Void @check {
+    selectedCheck(ws, selectionFixture, onlyOneAndTwo, passed: 4)
+    null
+  }
+
+  """
+  A project and a file selected together run just that file.
+  """
+  selectedProjectCheck(ws: Workspace!): Void @check {
+    selectedCheck(
+      ws,
+      selectionFixture,
+      ["--e2e-project=a", "--e2e-test-file=tests/one.e2e.ts"],
+      passed: 1,
+    )
+    null
+  }
+
+  """
+  With nothing selected out, each project runs whole, and a failing file
+  fails only its own check.
+  """
+  selectedWholeCheck(ws: Workspace!): Void @check {
+    selectedCheck(
+      ws,
+      selectionFixture,
+      [],
+      passed: 4,
+      failed: 2,
+      messages: ["e2e tests in a/tests/excluded.e2e.ts: 1 failure", "excluded test ran"],
+    )
+    null
+  }
+
+  """
+  Every selected file of a project shares one e2e run.
+  """
+  selectedSharedRunCheck(ws: Workspace!): Void @check {
+    # Each test fails with its container's id, so the messages show how many
+    # runs there were: exactly one per project.
+    let fixture = ["a", "b"].reduce(selectionFixture) { dir, p =>
+      ["one", "two"].reduce(dir) { d, name =>
+        d.withNewFile(
+          p + "/tests/" + name + ".e2e.ts",
+          "import { test } from 'e2e';\nimport { existsSync, readFileSync, writeFileSync } from 'node:fs';\n"
+            + "test('" + name + "', async () => {\n  if (!existsSync('/tmp/run-id')) writeFileSync('/tmp/run-id', Math.random().toString(36).slice(2));\n"
+            + "  throw new Error('run-id=" + p + "-' + readFileSync('/tmp/run-id', 'utf8') + '.');\n});\n",
+        )
+      }
+    }
+    let output = selectedCheck(ws, fixture, onlyOneAndTwo, passed: 0, failed: 4)
+    ["a", "b"].each { p =>
+      let ids = output.matchAll(Regexp("run-id=(" + p + "-[a-z0-9]+)\\.")).map { m => m.captures[0] ?? "" }.uniq
+      assert(ids.length == 1, "project " + p + " ran " + toString(ids.length) + " times: " + ids.join(", ") + "\n" + output)
+    }
+    null
+  }
+
+  """
+  A failed setup test of a file selected out fails the selected files that
+  depend on it, as not verified, and no other.
+  """
+  selectedSetupFailureCheck(ws: Workspace!): Void @check {
+    let fixture = selectionFixture
+      .withNewFile(
+        "a/e2e.config.ts",
+        "import { web } from '@e2e-dev/web';\nexport default { retries: 0, targets: [{ engine: web(), app: { url: 'http://127.0.0.1:9' } }] };\n",
+      )
+      .withNewFile(
+        "a/package.json",
+        "{ \"name\": \"a\", \"private\": true, \"type\": \"module\", \"devDependencies\": { \"@e2e-dev/web\": \"0.17.2\", \"e2e\": \"0.26.1\" } }\n",
+      )
+      .withNewFile(
+        "a/tests/excluded.e2e.ts",
+        "import { test } from 'e2e';\ntest.setup('sign in', { sessions: ['s'] }, async () => { throw new Error('setup exploded'); });\n",
+      )
+      .withNewFile("a/tests/two.e2e.ts", "import { test } from 'e2e';\ntest('two', { session: 's' }, async () => {});\n")
+    selectedCheck(
+      ws,
+      fixture,
+      ["--e2e-project=a"] + onlyOneAndTwo,
+      passed: 1,
+      failed: 1,
+      messages: ["e2e tests in a/tests/two.e2e.ts: not verified", "setup exploded"],
+    )
+    null
+  }
+
+  """
+  A file that does not load stops its project's run, so it fails every
+  selected file of it, naming the cause, and no other project.
+  """
+  selectedLoadErrorCheck(ws: Workspace!): Void @check {
+    let fixture = selectionFixture.withNewFile("a/tests/two.e2e.ts", "import { test } from 'e2e';\nimport './missing-module.ts';\ntest('two', async () => {});\n")
+    selectedCheck(
+      ws,
+      fixture,
+      onlyOneAndTwo,
+      passed: 2,
+      failed: 2,
+      messages: ["e2e tests in a/tests/one.e2e.ts: e2e run failed (exit 2) before running any test", "missing-module"],
+    )
+    null
+  }
+
+  """
+  A failure in a file no check covers fails every check of the run.
+  """
+  selectedOutsideFailureCheck(ws: Workspace!): Void @check {
+    # No source tells these `tests`, so the keys are the files named like
+    # tests, which leaves out hidden.check.ts. e2e runs it, and it fails.
+    let fixture = selectionFixture
+      .withNewFile("a/e2e.config.ts", selectionConfig(", tests: JSON.parse('[\"tests/*.e2e.ts\", \"tests/*.check.ts\"]')"))
+      .withoutFile("a/tests/excluded.e2e.ts")
+      .withNewFile("a/tests/hidden.check.ts", "import { test } from 'e2e';\ntest('hidden', async () => { throw new Error('hidden failure'); });\n")
+    selectedCheck(
+      ws,
+      fixture,
+      ["--e2e-project=a"],
+      passed: 0,
+      failed: 2,
+      messages: ["failures outside the selected test files", "hidden failure"],
+    )
+    null
+  }
+
+  """
+  A selected file e2e doesn't run fails as not run instead of passing.
+  """
+  selectedNeverRanCheck(ws: Workspace!): Void @check {
+    let fixture = selectionFixture
+      .withNewFile("a/e2e.config.ts", selectionConfig(", tests: JSON.parse('[\"tests/*.e2e.ts\", \"!tests/excluded.e2e.ts\"]')"))
+    selectedCheck(
+      ws,
+      fixture,
+      ["--e2e-project=a"],
+      passed: 2,
+      failed: 1,
+      messages: ["e2e tests in a/tests/excluded.e2e.ts: did not run"],
+    )
+    null
+  }
+
+  """
+  A project whose config can't be loaded fails alone, with e2e's reason;
+  listing still reads its files.
+  """
+  selectedBrokenConfigCheck(ws: Workspace!): Void @check {
+    let fixture = selectionFixture.withNewFile("a/e2e.config.ts", "this is {{ not ( javascript\n")
+    selectedCheck(ws, fixture, onlyOneAndTwo, passed: 2, failed: 2, messages: ["the e2e config of a does not load"])
+    null
+  }
+
+  """
+  A project that can't be installed fails alone, naming the command.
+  """
+  selectedInstallFailureCheck(ws: Workspace!): Void @check {
+    let fixture = selectionFixture.withNewFile("a/package.json", uninstallable)
+    selectedCheck(ws, fixture, onlyOneAndTwo, passed: 2, failed: 2, messages: ["install failed (npm install, exit"])
+    null
+  }
+
+  let uninstallable: String! {
+    "{ \"name\": \"a\", \"private\": true, \"scripts\": { \"preinstall\": \"exit 3\" }, \"devDependencies\": { \"e2e\": \"0.0.0-does-not-exist\" } }\n"
+  }
+
+  """
+  Listing installs nothing and runs no e2e, even for a config whose text
+  does not settle its tests: a project that can't be installed still lists.
+  """
+  selectedListingCheck(ws: Workspace!): Void @check {
+    let fixture = selectionFixture
+      .withNewFile("a/package.json", uninstallable)
+      .withNewFile("a/base.ts", "export const base = { tests: ['tests/{one,two}.e2e.ts'.replace('x', 'y')] };\n")
+      .withNewFile("a/e2e.config.ts", "import { base } from './base.ts';\nexport default { ...base, targets: [] };\n")
+    let result = selectedRun(ws, fixture, ["--progress=plain", "-vvv", "-l", "--all", "--e2e-project=a"])
+    let output = result.stdout + result.stderr
+    assert(result.exitCode == 0, "listing failed:\n" + output)
+    ["one", "two", "excluded"].each { name =>
+      assert(output.contains("tests/" + name + ".e2e.ts"), "listing lacks " + name + ":\n" + output)
+    }
+    # The scan is a command too, so the output does show them.
+    assert(output.contains("scan.mjs"), "the scan's command is not shown:\n" + output)
+    ["npm install", "e2e list", "e2e doctor", "e2e run"].each { command =>
+      assert(output.contains(command) == false, "listing ran " + command + ":\n" + output)
+    }
+    null
+  }
+
+  # What the telemetry fixture's reporter exports, as its collector received
+  # it: each span under its parent, with its status, its test attributes and
+  # its logs.
+  let exported(ws: Workspace!): String! {
+    e2e(environment: ["E2E_DEV_COLLECT=1"]).projects(ws).get(key: "fixtures/telemetry").report(ws).file("spans.txt").contents
+  }
+
+  let expectedSpans: String! {
+    [
+      "tests/suite.e2e.ts ERROR (suite=failure; boundary)",
+      "  hooked ERROR (suite=failure; boundary)",
+      "    never runs (case=skipped; tests/suite.e2e.ts::hooked::never runs; boundary; stderr: beforeAll failed: hook failure)",
+      "  outer ERROR (suite=failure; boundary)",
+      "    fails ERROR (case=fail; tests/suite.e2e.ts::outer::fails; boundary; exception; stderr: Error: deliberate)",
+      "      retry #1 ERROR (exception; stderr: Error: deliberate)",
+      "    inner :: group OK (suite=success; boundary)",
+      "      passes OK (case=pass; tests/suite.e2e.ts::outer::inner :: group::passes; boundary; stdout: from the test)",
+      "        a step",
+      "          a nested step",
+      "    is flaky OK (case=pass; tests/suite.e2e.ts::outer::is flaky; boundary; exception; stderr: TestError: expected true to be false)",
+      "      retry #1 OK",
+      "        tries",
+      "      tries ERROR",
+      "    is skipped (case=skipped; tests/suite.e2e.ts::outer::is skipped; boundary)",
+      "  serial ERROR (suite=failure; boundary)",
+      "    first OK (case=pass; tests/suite.e2e.ts::serial::first; boundary)",
+      "      in a serial member",
+      "    second ERROR (case=fail; tests/suite.e2e.ts::serial::second; boundary; exception; stderr: Error: serial failure)",
+      "    third (case=skipped; tests/suite.e2e.ts::serial::third; boundary)",
+      "",
+    ].join("\n")
+  }
+
+  """
+  A run exports every test, step, retry and log as spans under the exec's,
+  ended, with the attributes Dagger reads.
+  """
+  telemetryCheck(ws: Workspace!): Void @check {
+    let got = exported(root(ws))
+    let requested = [
+      "tests/request.e2e.ts OK (suite=success; boundary)",
+      "  requests OK (case=pass; tests/request.e2e.ts::requests; boundary)",
+      "    request.get GET http://127.0.0.1:4175/health",
+      "",
+    ].join("\n")
+    assert(got == requested + expectedSpans, "unexpected spans:\n" + got)
+    null
+  }
+
+  """
+  A run narrowed to some tests exports only those.
+  """
+  narrowedTelemetryCheck(ws: Workspace!): Void @check {
+    let w = root(ws)
+    let got = e2e(environment: ["E2E_DEV_COLLECT=1"], args: ["--grep", "passes"])
+      .projects(w)
+      .get(key: "fixtures/telemetry")
+      .report(w)
+      .file("spans.txt")
+      .contents
+    assert(
+      got.split("\n").filter { line => line.contains("case=") }.length == 1,
+      "unselected tests were exported:\n" + got,
+    )
+    null
+  }
+
+  # A workspace holding one fixture, on the oldest supported e2e.
+  let onOldE2e(ws: Workspace!, fixture: String!, web: Boolean!): Workspace! {
+    let dependencies = if (web) { "\"@e2e-dev/web\": \"0.16.1\", " } else { "" }
+    directory
+      .withDirectory(
+        "fixtures/" + fixture,
+        ws
+          .directory("/fixtures/" + fixture, exclude: ["package-lock.json", "node_modules", ".e2e", "tests/request.e2e.ts"])
+          .withNewFile(
+            "package.json",
+            "{ \"name\": \"old\", \"private\": true, \"type\": \"module\", \"devDependencies\": { " + dependencies + "\"e2e\": \"0.24.0\" } }\n",
+          ),
+      )
+      .asWorkspace
+  }
+
+  """
+  The oldest supported e2e: a browser project with sessions and serial
+  groups passes, and its telemetry is that of the newest, save test.step,
+  which it does not have.
+  """
+  oldE2eCheck(ws: Workspace!): Void @check {
+    let browser = onOldE2e(ws, "app-command", true)
+    e2e.projects(browser).get(key: "fixtures/app-command").test(browser)
+    let spans = exported(onOldE2e(ws, "telemetry", false))
+    let stepless = expectedSpans.split("\n").filter { line =>
+      ["a step", "a nested step", "in a serial member", "tries", "tries ERROR"].contains(line.trimSpace) == false
+    }.join("\n")
+    assert(spans == stepless, "unexpected spans on the oldest e2e:\n" + spans)
+    null
+  }
+
+  # A browserless project in "p", with files on top.
+  let workspaceOf(files: Directory!): Workspace! {
+    directory
+      .withNewFile("p/package.json", packageJson("", ""))
+      .withNewFile("p/e2e.config.ts", selectionConfig(""))
+      .withDirectory("/", files)
+      .asWorkspace
+  }
+
+  let packageJson(fields: String!, dependencies: String!): String! {
+    "{ \"name\": \"p\", \"private\": true, \"type\": \"module\"" + fields + ", \"devDependencies\": { " + dependencies + "\"e2e\": \"0.26.1\" } }\n"
+  }
+
+  # A test of an expression.
+  let testing(imports: String!, expression: String!, value: String!): String! {
+    "import { expect, test } from 'e2e';\n" + imports + "\ntest('t', async () => { expect(" + expression + ").toBe('" + value + "'); });\n"
+  }
+
+  """
+  setup runs after the source is in place and before the tests, with the
+  environment, and even a config may import what it makes.
+  """
+  setupCheck: Void @check {
+    let ws = workspaceOf(
+      directory
+        .withNewFile("p/e2e.config.ts", "import './generated.mjs';\n" + selectionConfig(""))
+        .withNewFile("p/tests/a.e2e.ts", testing(
+          "import { made } from '../generated.mjs';",
+          "made",
+          "hello=world",
+        )),
+    )
+    let tool = e2e(environment: ["GREETING=hello=world"], setup: ["echo \"export const made = '$GREETING';\" > generated.mjs"])
+    tool.projects(ws).get(key: "p").test(ws)
+    let without = { e2e.projects(ws).get(key: "p").test(ws); "passed" } rescue {
+      err: Error! => err.message
+    }
+    assert(without.contains("generated.mjs"), "a config missing a generated file did not say so: " + without)
+    null
+  }
+
+  """
+  An install sees what it copies or runs, without settings: a file:
+  dependency, and the source an install script reads.
+  """
+  installInputsCheck: Void @check {
+    let copied = workspaceOf(
+      directory
+        .withNewFile("p/package.json", packageJson("", "\"dep\": \"file:./dep\", "))
+        .withNewFile("p/dep/package.json", "{ \"name\": \"dep\", \"version\": \"1.0.0\", \"type\": \"module\", \"exports\": \"./index.js\" }\n")
+        .withNewFile("p/dep/index.js", "export const answer = 'from dep';\n")
+        .withNewFile("p/tests/a.e2e.ts", testing(
+          "import { answer } from 'dep';",
+          "answer",
+          "from dep",
+        )),
+    )
+    e2e.projects(copied).get(key: "p").test(copied)
+    let scripted = workspaceOf(
+      directory
+        .withNewFile("p/package.json", packageJson(
+          ", \"scripts\": { \"postinstall\": \"node src/make.mjs\" }",
+          "",
+        ))
+        .withNewFile("p/src/make.mjs", "import { writeFileSync } from 'node:fs';\nwriteFileSync('/tmp/made', 'by postinstall');\n")
+        .withNewFile("p/tests/a.e2e.ts", testing(
+          "import { readFileSync } from 'node:fs';",
+          "readFileSync('/tmp/made', 'utf8')",
+          "by postinstall",
+        )),
+    )
+    e2e.projects(scripted).get(key: "p").test(scripted)
+  }
+
+  """
+  A pnpm package the install copies is built before it, with the sources the
+  install is told to read.
+  """
+  beforeInstallCheck: Void @check {
+    let ws = workspaceOf(
+      directory
+        .withNewFile("package.json", "{ \"name\": \"root\", \"private\": true, \"packageManager\": \"pnpm@11.27.1\" }\n")
+        .withNewFile("pnpm-workspace.yaml", "packages:\n  - p\n  - lib\ninjectWorkspacePackages: true\n")
+        .withNewFile("lib/package.json", "{ \"name\": \"lib\", \"version\": \"1.0.0\", \"type\": \"module\", \"exports\": \"./dist/index.js\", \"files\": [\"dist\"], \"scripts\": { \"build\": \"mkdir -p dist && cp src/index.js dist/index.js\" } }\n")
+        .withNewFile("lib/src/index.js", "export const built = 'built';\n")
+        .withNewFile("p/package.json", packageJson("", "\"lib\": \"workspace:*\", "))
+        .withNewFile("p/tests/a.e2e.ts", testing(
+          "import { built } from 'lib';",
+          "built",
+          "built",
+        )),
+    )
+    e2e(
+      beforeInstall: ["cd lib && npm run build"],
+      installInclude: ["lib/**"],
+      installFlags: ["--no-frozen-lockfile", "--filter", "p..."],
+    ).projects(ws).get(key: "p").test(ws)
+  }
+
+  """
+  Settings that replace a detection: the container, the package manager and
+  the browsers.
+  """
+  overridesCheck: Void @check {
+    let ws = workspaceOf(
+      directory.withNewFile("p/tests/a.e2e.ts", testing(
+        "",
+        "process.env.MARK",
+        "from baseCtr",
+      )),
+    )
+    let ctr = container.from("docker.io/library/node:24.23.0-bookworm-slim").withEnvVariable(
+      "MARK",
+      "from baseCtr",
+    )
+    e2e(baseCtr: ctr).projects(ws).get(key: "p").test(ws)
+    let project = e2e(packageManager: "pnpm", browsers: ["webkit"], baseImageAddress: "example.com/node:1").projects(ws).get(key: "p")
+    assert(project.packageManager(ws) == "pnpm", "the packageManager setting did not win")
+    assert(project.browsers(ws).join(",") == "webkit", "the browsers setting did not win")
+    assert(project.imageAddress(ws) == "example.com/node:1", "the baseImageAddress setting did not win")
+    let scripted = workspaceOf(
+      directory
+        .withNewFile("p/package.json", packageJson(
+          ", \"scripts\": { \"postinstall\": \"exit 3\" }",
+          "",
+        ))
+        .withNewFile("p/tests/a.e2e.ts", testing("", "'x'", "x")),
+    )
+    let failed = {
+      e2e.projects(scripted).get(key: "p").test(scripted)
+      "passed"
+    } rescue {
+      err: Error! => err.message
+    }
+    assert(failed.contains("install failed (npm install, exit"), "a failed install was not named: " + failed)
+    e2e(installFlags: ["--ignore-scripts"]).projects(scripted).get(key: "p").test(scripted)
+  }
+
+  """
+  What users meet first fails with what to do about it.
+  """
+  messagesCheck(ws: Workspace!): Void @check {
+    let failing(files: Directory!, tool: E2E!): String! {
+      let w = workspaceOf(files)
+      let outcome = {
+        tool.projects(w).get(key: "p").test(w)
+        "passed"
+      } rescue {
+        err: Error! => err.message
+      }
+      outcome
+    }
+    let test = "import { test } from 'e2e';\ntest('t', async () => {});\n"
+    let missing = failing(
+      directory.withNewFile("p/package.json", "{}").withNewFile(
+        "p/tests/a.e2e.ts",
+        test,
+      ),
+      e2e,
+    )
+    assert(
+      missing.contains("e2e is not installed: add it to the devDependencies"),
+      "missing e2e: " + missing,
+    )
+    let unrunnable = failing(
+      directory
+        .withNewFile("p/package.json", packageJson("", "\"@e2e-dev/mobile\": \"0.13.1\", "))
+        .withNewFile("p/e2e.config.ts", "import { mobile } from '@e2e-dev/mobile';\nexport default { targets: [{ name: 'ios', engine: mobile({ platform: 'ios' }), app: { bundleId: 'x' } }] };\n")
+        .withNewFile("p/tests/a.e2e.ts", test),
+      e2e,
+    )
+    assert(unrunnable.contains("ios needs a local simulator or emulator"), "no runnable target: " + unrunnable)
+    let provider = failing(directory.withNewFile("p/tests/a.e2e.ts", test), e2e(modelProvider: "nope"))
+    assert(provider.contains("unknown E2E_MODEL_PROVIDER nope"), "unknown provider: " + provider)
+    let model = failing(directory.withNewFile("p/tests/a.e2e.ts", test), e2e(modelProvider: "anthropic"))
+    assert(model.contains("needs E2E_MODEL"), "provider without a model: " + model)
+    let endpoint = failing(directory.withNewFile("p/tests/a.e2e.ts", test), e2e(
+      modelProvider: "openai-compatible",
+      model: "m",
+    ))
+    assert(endpoint.contains("needs E2E_MODEL_ENDPOINT"), "provider without an endpoint: " + endpoint)
+    null
   }
 }
