@@ -1,0 +1,12 @@
+{
+  "name": "fixture-yarn-pnp",
+  "private": true,
+  "type": "module",
+  "packageManager": "yarn@4.12.0",
+  "scripts": {
+    "e2e": "echo not this one; exit 1"
+  },
+  "devDependencies": {
+    "e2e": "0.26.1"
+  }
+}

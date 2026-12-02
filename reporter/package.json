@@ -1,0 +1,19 @@
+{
+  "name": "@dagger.io/e2e-reporter",
+  "description": "e2e reporter that sends test telemetry to Dagger as OpenTelemetry spans and logs",
+  "private": true,
+  "type": "module",
+  "main": "./reporter.mjs",
+  "dependencies": {
+    "@dagger.io/telemetry": "^0.0.5",
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/api-logs": "^0.219.0",
+    "@opentelemetry/sdk-node": "^0.219.0"
+  },
+  "overrides": {
+    "@grpc/grpc-js": "^1.14.4",
+    "@grpc/proto-loader": "^0.8.1",
+    "@opentelemetry/sdk-node": "^0.219.0",
+    "protobufjs": "^7.6.4"
+  }
+}

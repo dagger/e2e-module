@@ -1,0 +1,62 @@
+{
+  "schemaVersion": "trace-1",
+  "createdAt": "2026-12-02T17:57:01.374Z",
+  "payload": {
+    "actions": [
+      {
+        "name": "tap",
+        "summary": "tap button \"Add item\"",
+        "target": {
+          "role": "button",
+          "name": "Add item"
+        }
+      }
+    ],
+    "executor": {
+      "name": "e2e-default-agent",
+      "version": "2"
+    },
+    "recordedFor": {
+      "testId": "tests/agent.e2e.ts::adds%20an%20item",
+      "targetId": "chromium",
+      "instructionDigest": "c0375bedcd73e8bdb9755ab8349ed87cbaa8803bdd0cf7aec8d9d0a8ce05c08a",
+      "paramsDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "callIndex": 0,
+      "agent": "default"
+    },
+    "recordedBy": {
+      "provider": "fake.chat",
+      "model": "fake"
+    },
+    "summary": "Added an item.",
+    "startPath": "/",
+    "endPath": "/",
+    "endAnchors": [
+      {
+        "role": "listitem",
+        "name": "Item 1"
+      },
+      {
+        "role": "list",
+        "name": "Items"
+      }
+    ],
+    "goneAnchors": [
+      {
+        "role": "status",
+        "name": "0 items"
+      }
+    ],
+    "endWaitMs": 10191,
+    "keyedBy": {
+      "cacheSchema": "trace-1",
+      "policyVersion": "conservative/6",
+      "project": "e139fba95d43a8acd9d4f58e7bcedc60e7dab4eefe815dacc62a043877a99b59",
+      "platform": "web",
+      "engineName": "web",
+      "engineSpiVersion": 1,
+      "appIdentity": "f9f49ed79c2662c7f6e0522da33af26cd0588919fce8b674530ba7c83e5d217c",
+      "agentContextDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  }
+}

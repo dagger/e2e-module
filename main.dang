@@ -1,0 +1,1695 @@
+pub description = "Run e2e (https://e2e.com) tests against your projects, with workspace service wiring and test telemetry"
+
+# Basenames that mark an e2e project directory, in the order e2e picks them.
+let configNames: [String!]! = [
+  "e2e.config.ts",
+  "e2e.config.mts",
+  "e2e.config.js",
+  "e2e.config.mjs",
+]
+
+# e2e's default `tests`.
+let defaultTests: [String!]! = ["tests/**/*.e2e.ts"]
+
+# A pinned Node image: it installs the runtime library and runs the indexer.
+let toolImage = "docker.io/library/node:24-alpine"
+
+# Where a run keeps e2e's output, exit status and log.
+let resultsDir = "/tmp/dagger-e2e"
+
+# Where the runtime library (reporter, model, helpers) is mounted.
+let libraryDir = "/opt/dagger-e2e"
+
+# range returns [1, 2, ..., n]
+let range(n: Int!): [Int!]! {
+  if (n <= 0) {
+    [] :: [Int!]!
+  } else {
+    range(n - 1) + [n]
+  }
+}
+
+# sorted orders strings bytewise, so keys (and their cache keys) are stable.
+let sorted(items: [String!]!): [String!]! {
+  let empty: [String!]! = []
+  items.reduce(empty) { acc, item =>
+    acc.takeWhile { x => x <= item } + [item] + acc.dropWhile { x => x <= item }
+  }
+}
+
+# inOrder reports whether items are already in byte order, as discovery
+# returns keys, so the common case skips sorted's quadratic work.
+let inOrder(items: [String!]!): Boolean! {
+  items.reduce({{last: "", ok: true}}) { acc, item =>
+    {{last: item, ok: acc.ok and acc.last <= item}}
+  }.ok
+}
+
+# rootPath resolves a path — cwd-relative, or absolute from the workspace
+# root — to a workspace-root-relative path ("." is the workspace root).
+let rootPath(cwd: String!, p: String!): String! {
+  let start = if (p.hasPrefix("/")) {
+    [] :: [String!]!
+  } else {
+    cwd.split("/").filter { s => s != "" and s != "." }
+  }
+  let segments = p.split("/").reduce(start) { acc, seg =>
+    if (seg == "" or seg == ".") {
+      acc
+    } else if (seg == "..") {
+      acc.dropLast(1)
+    } else {
+      acc + [seg]
+    }
+  }
+  if (segments.length == 0) { "." } else { segments.join("/") }
+}
+
+# wsPath turns a root-relative path into the absolute form the Workspace API
+# resolves from the workspace root.
+let wsPath(p: String!): String! {
+  if (p == ".") { "/" } else { "/" + p }
+}
+
+# appPath is where a root-relative path lives inside the test container.
+let appPath(p: String!): String! {
+  if (p == ".") { "/app" } else { "/app/" + p }
+}
+
+# dirOf returns the root-relative directory of an absolute workspace path
+# returned by findUp ("/e2e/package.json" → "e2e").
+let dirOf(found: String!): String! {
+  let dir = found.trimPrefix("/").split("/").dropLast(1).join("/")
+  if (dir == "") { "." } else { dir }
+}
+
+# depth counts a root-relative path's segments; the root "." has none.
+let depth(p: String!): Int! {
+  if (p == ".") { 0 } else { p.split("/").length }
+}
+
+# under reports whether root-relative path p is dir or inside it.
+let under(dir: String!, p: String!): Boolean! {
+  dir == "." or p == dir or p.hasPrefix(dir + "/")
+}
+
+# relPath is p relative to dir, for a p under dir.
+let relPath(dir: String!, p: String!): String! {
+  if (dir == ".") { p } else { p.trimPrefix(dir + "/") }
+}
+
+# A JS string literal: single, double, or backtick without interpolation.
+let stringLiteral = `'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|` + "`" + `(?:[^` + "`" + `$\\]|\\[\s\S])*` + "`"
+
+# A JS regex literal body and flags.
+let regexLiteral = `/(?:[^/\\\n\[*]|\\.|\[(?:[^\]\\\n]|\\.)*\])(?:[^/\\\n\[]|\\.|\[(?:[^\]\\\n]|\\.)*\])*/[a-z]*`
+
+# Comments, strings and regex literals: everything whose brackets and commas
+# are not code. Template strings are masked whole, ${} parts included. A
+# regex literal is recognized only after a character that can precede an
+# expression, captured so masking keeps it.
+let tokenPattern = `//[^\n]*|/\*[\s\S]*?\*/|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|` + "`" + `(?:[^` + "`" + `\\]|\\[\s\S])*` + "`" + `|([:\[,(=!&|?]\s*)` + regexLiteral
+
+# A run of n filler characters.
+let fill(n: Int!, char: String!): String! {
+  "".padRight(n).replace(" ", char)
+}
+
+# Byte length of an ASCII string.
+let size(s: String!): Int! { s.split("").length }
+
+# The bytes of s in [start, end); s must be ASCII.
+let slice(s: String!, start: Int!, end: Int!): String! {
+  s.truncate(end).trimPrefix(s.truncate(start))
+}
+
+# Replace comments, strings and regex literals with filler of the same length,
+# so offsets line up with the source while their brackets and commas vanish.
+let mask(source: String!): String! {
+  source.rewriteMatches(Regexp(tokenPattern)) { m =>
+    let lead = m.captures[0] ?? ""
+    # Comments read as whitespace; literals as an opaque word.
+    let char = if (m.string.hasPrefix("/")) { " " } else { "_" }
+    lead + fill(m.end - m.start - size(lead), char)
+  }
+}
+
+# Replace every innermost bracketed group with filler of the same length,
+# keeping a marker for its opening bracket: "~" for {, "^" for [, "%" for (.
+let flattenOnce(masked: String!): String! {
+  masked.rewriteMatches(`[{\[(][^{}\[\]()]*[}\])]`) { m =>
+    let open = if (m.string.hasPrefix("{")) { "~" } else if (m.string.hasPrefix("[")) { "^" } else { "%" }
+    open + fill(m.end - m.start - 1, "_")
+  }
+}
+
+# The group opening at offset start, once everything nested in it has been
+# flattened: its own top level is then plain text. Null when there is none.
+let groupAt(masked: String!, start: Int!): String {
+  let hits = masked.matchAll(`[{\[(][^{}\[\]()]*[}\])]`).filter { m => m.start == start }
+  let hit = hits[0]
+  if (hit != null) {
+    return hit.string
+  }
+  let next = flattenOnce(masked)
+  if (next == masked) {
+    return null
+  }
+  groupAt(next, start)
+}
+
+# A string literal's value, or null when text is anything else.
+let stringValue(text: String!): String {
+  let m = text.trimSpace.match(Regexp(`^(?:'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|` + "`" + `([^` + "`" + `$\\]*)` + "`" + `)$`))
+  if (m == null) {
+    return null
+  }
+  m.captures.join("").replaceMatches(`\\(.)`, "$1")
+}
+
+# The source with non-ASCII characters replaced, so byte offsets and
+# character offsets agree.
+let ascii(source: String!): String! {
+  source.replaceMatches(`[^\x00-\x7F]`, with: "?")
+}
+
+# The source with comments blanked and everything else intact.
+let uncomment(source: String!): String! {
+  source.rewriteMatches(Regexp(tokenPattern)) { m =>
+    if (m.string.hasPrefix("/")) { fill(m.end - m.start, " ") } else { m.string }
+  }
+}
+
+# The source text a top-level `const name = <value>` (or let/var) binds name
+# to, up to its end: a whole bracketed array, else the rest of the statement.
+# Null when name is no identifier or isn't bound that way in the file.
+let boundLiteral(source: String!, masked: String!, name: String!): String {
+  if (name.containsMatch(`^[A-Za-z_$][A-Za-z0-9_$]*$`) == false) {
+    return null
+  }
+  let decl = masked.match(Regexp(`(?:^|[;\n])\s*(?:export\s+)?(?:const|let|var)\s+` + Regexp.escape(name) + `\s*(?::[^=;]*)?=\s*`))
+  if (decl == null) {
+    return null
+  }
+  let at = decl.end
+  if (slice(masked, at, at + 1) == "[") {
+    let group = groupAt(masked, at)
+    return if (group == null) { null } else { slice(source, at, at + size(group)) }
+  }
+  let rest = slice(masked, at, size(masked)).match(`^[^;\n]*`)
+  if (rest == null) { null } else { slice(source, at, at + rest.end) }
+}
+
+# splitInto divides items into at most count contiguous groups whose sizes
+# differ by at most one, keeping their order.
+let splitInto(items: [String!]!, count: Int!): [[String!]!]! {
+  let n = items.length
+  let groups = if (count < n) { count } else { n }
+  if (groups <= 0) {
+    return [] :: [[String!]!]!
+  }
+  let size = n / groups
+  let extra = n % groups
+  range(groups).map { k =>
+    let i = k - 1
+    let start = i * size + (if (i < extra) { i } else { extra })
+    let length = size + (if (i < extra) { 1 } else { 0 })
+    items.dropFirst(start).takeFirst(length)
+  }
+}
+
+# One `tests` entry as a regexp over project-relative paths, by e2e's grammar:
+# a whole `**` segment crosses directories, `*` and `?` stay within a name, and
+# neither they nor `**` match a name starting with a dot. Null for what e2e
+# refuses with INVALID_GLOB, which it then reports itself.
+let globRegex(glob: String!): String {
+  if (glob.containsMatch(`[{}\[\]\\]|[?*+@!]\(|^/|(?:^|/)\.\.(?:/|$)|/\.?$`)) {
+    return null
+  }
+  let segments = glob.split("/").filter { s => s != "" and s != "." }
+  if (segments.length == 0 or segments.any { s => s.contains("**") and s != "**" }) {
+    return null
+  }
+  let name(segment: String!): String! {
+    let rest = Regexp.escape(segment).replace(`\*`, "[^/]*").replace(`\?`, "[^/]")
+    if (segment.hasPrefix("*")) {
+      "(?:[^/.]" + "[^/]*)?" + rest.trimPrefix("[^/]*")
+    } else if (segment.hasPrefix("?")) {
+      "[^/.]" + rest.trimPrefix("[^/]")
+    } else {
+      rest
+    }
+  }
+  let last = segments.takeLast(1)[0] ?? ""
+  let dirs = segments.dropLast(1).map { s => if (s == "**") { "(?:[^/.][^/]*/)*" } else { name(s) + "/" } }
+  let file = if (last == "**") { "(?:[^/.][^/]*/)*[^/.][^/]*" } else { name(last) }
+  "^" + dirs.join("") + file + "$"
+}
+
+# Whether a project-relative path is a test file: an including entry matches
+# it and no excluding one does, whatever their order.
+let isTest(globs: [String!]!, file: String!): Boolean! {
+  let matches(glob: String!): Boolean! {
+    file.containsMatch(Regexp(globRegex(glob) ?? "^$"))
+  }
+  globs.any { g => g.hasPrefix("!") == false and matches(g) }
+    and globs.any { g => g.hasPrefix("!") and matches(g.trimPrefix("!")) } == false
+}
+
+# The strings of a string literal or an array of them, or null when text is
+# anything else.
+let stringsValue(text: String!): [String!] {
+  let trimmed = text.trimSpace.replaceMatches(`\s+as\s+const$`, with: "")
+  if ((trimmed.hasPrefix("[") and trimmed.hasSuffix("]")) == false) {
+    let single = stringValue(trimmed)
+    return if (single == null) { null } else { [single] }
+  }
+  let inner = trimmed.trimPrefix("[").trimSuffix("]")
+  let element = Regexp(`\s*(?:` + stringLiteral + `)\s*(?:,|$)`)
+  if (inner.replaceMatches(element, with: "").trimSpace != "") {
+    return null
+  }
+  let values = inner.matchAll(Regexp(stringLiteral)).map { m => stringValue(m.string) ?? "" }
+  if (values.length == 0 or values.contains("")) { null } else { values }
+}
+
+# The `tests` a config sets, read from its text: null unless the text settles
+# it, in which case e2e is asked instead. Never a guess, since a wrong answer
+# would leave tests out: the default export must be one object literal (or a
+# const that is), with no spread, quoted or computed key that could set `tests`.
+let staticTests(config: String!): [String!] {
+  let source = ascii(config)
+  let masked = mask(source)
+  let clean = uncomment(source)
+  if (masked.containsMatch(`\.tests\s*=[^=]`)) {
+    return null
+  }
+  let direct = masked.match(`export\s+default\s+(?:defineConfig\s*\(\s*)?\{`)
+  let at = if (direct != null) {
+    direct.end - 1
+  } else {
+    let named = masked.match(`export\s+default\s+(?:defineConfig\s*\(\s*)?([A-Za-z_$][\w$]*)\s*(?:[;)\n]|satisfies\b|as\b|$)`)
+    let name = if (named == null) { "" } else { named.captures[0] ?? "" }
+    let decl = if (name == "") {
+      null
+    } else {
+      masked.match(
+        Regexp(`(?:^|[;\n])\s*(?:export\s+)?const\s+` + Regexp.escape(name) + `\s*(?::[^=;]*)?=\s*(?:defineConfig\s*\(\s*)?\{`),
+      )
+    }
+    if (decl == null) { -1 } else { decl.end - 1 }
+  }
+  let body = if (at < 0) { null } else { groupAt(masked, at) }
+  if (body == null) {
+    return null
+  }
+  # Nested groups are flattened, so what is left is the object's top level:
+  # string keys are masked to "_", computed ones to "^".
+  if (body.containsMatch(`\.\.\.|[{,]\s*(?:_+|\^_*)\s*:`)) {
+    return null
+  }
+  let mentions = body.matchAll(`\btests\b`).length
+  if (mentions == 0) {
+    return defaultTests
+  }
+  let key = body.match(`[{,]\s*tests\s*:`)
+  if (key == null or mentions > 1) {
+    return null
+  }
+  let value = slice(body, key.end, size(body)).match(`^[^,}]*`)
+  let end = key.end + (if (value == null) { 0 } else { value.end })
+  let text = slice(clean, at + key.end, at + end)
+  # ascii() may have put a "?" in place of another character.
+  if (source != config and text.contains("?")) {
+    return null
+  }
+  let globs = stringsValue(text) ?? stringsValue(boundLiteral(clean, masked, text.trimSpace) ?? "")
+  if (globs == null or globs.any { g => globRegex(g.trimPrefix("!")) == null }) { null } else { globs }
+}
+
+"""
+Run e2e tests against the projects in a workspace.
+"""
+type E2e {
+  """
+  Base container override. When null, the image is derived per project.
+  """
+  baseCtr: Container
+
+  """
+  Service under test, bound into the test container as `serviceHostname`.
+  """
+  service: Service
+
+  """
+  Hostname the service is bound as inside the test container.
+  """
+  serviceHostname: String!
+
+  """
+  Image to run tests in. Empty derives it per project.
+  """
+  baseImageAddress: String!
+
+  """
+  Package manager used to install dependencies; empty detects it per project.
+  """
+  packageManager: String!
+
+  """
+  Extra arguments for the install command.
+  """
+  installFlags: [String!]!
+
+  """
+  What the install reads beyond package manifests and lockfiles, as globs
+  relative to the install root. Empty detects it.
+  """
+  installInclude: [String!]!
+
+  """
+  Shell commands run in the install root before the install.
+  """
+  beforeInstall: [String!]!
+
+  """
+  Shell commands run in the project directory before the tests.
+  """
+  setup: [String!]!
+
+  """
+  Browsers installed for web targets; empty asks e2e which the targets need.
+  """
+  browsers: [String!]!
+
+  """
+  Targets to run, by name; empty runs every one a Linux container can.
+  """
+  targets: [String!]!
+
+  """
+  Environment variables for the test containers, as KEY=VALUE.
+  """
+  environment: [String!]!
+
+  """
+  Extra arguments passed to every `e2e run`.
+  """
+  args: [String!]!
+
+  """
+  Built-in e2e reporters every run uses in place of the config's; empty keeps
+  the config's.
+  """
+  reporters: [String!]!
+
+  """
+  Number of shards each project's tests run in.
+  """
+  shards: Int!
+
+  """
+  The provider serving agent steps (E2E_MODEL_PROVIDER), empty for none.
+  """
+  modelProvider: String!
+
+  """
+  The model id (E2E_MODEL); empty uses the provider's default.
+  """
+  model: String!
+
+  """
+  The base URL of an openai-compatible provider (E2E_MODEL_ENDPOINT).
+  """
+  modelEndpoint: String!
+
+  let secrets: [Secret!]!
+  let secretNames: [String!]!
+  let modelApiKey: Secret
+
+  new(
+    """
+    Base container to use instead of the derived image
+    (wireable: settings.baseCtr = "dag://<module>/<function>"). It needs Node,
+    and apt to install the browsers' system libraries.
+    """
+    baseCtr: Container,
+    """
+    Service to run tests against
+    (wireable: settings.service = "dag://<module>/<function>" for any Service-returning function).
+    It answers on the loopback port each target's local `app.url` names, and
+    `app.command` is not started. Omit it when the config starts the app, or
+    its `app.url` is a deployed one.
+    """
+    service: Service,
+    """
+    Hostname the service is bound as inside the test container.
+    """
+    serviceHostname: String! = "app",
+    """
+    Image to run tests in. Empty (default) derives node:<version>-bookworm
+    from the project's Node version file, else node:24-bookworm.
+    """
+    baseImageAddress: String! = "",
+    """
+    Package manager used to install dependencies (npm, yarn, pnpm, bun).
+    Empty (default) detects it from the install root's package.json
+    "packageManager" field, else its lockfile, else npm.
+    """
+    packageManager: String! = "",
+    """
+    Extra arguments appended to the install command (e.g. ["--filter", "web..."]).
+    """
+    installFlags: [String!]! = [],
+    """
+    What the install reads beyond package manifests, lockfiles and
+    package-manager config, as globs relative to the install root (e.g.
+    ["packages/sdk/**"]). Other source edits then don't re-run it. Empty
+    (default) adds the directories the install copies, or the whole source
+    when an install script may read it.
+    """
+    installInclude: [String!]! = [],
+    """
+    Shell commands run in the install root before the install (e.g. building
+    a workspace package that the install copies).
+    """
+    beforeInstall: [String!]! = [],
+    """
+    Shell commands run in the project directory once dependencies and the
+    full source are in place, before the tests (e.g. ["npm run build"] for an
+    app that `app.command` starts).
+    """
+    setup: [String!]! = [],
+    """
+    Browsers to install (chromium, firefox, webkit). Empty (default) installs
+    those `e2e doctor` says the targets need.
+    """
+    browsers: [String!]! = [],
+    """
+    Targets to run, by name. Empty (default) runs every target a Linux
+    container can: all but those on a local simulator, emulator or desktop.
+    """
+    targets: [String!]! = [],
+    """
+    Environment variables set in the test containers, as KEY=VALUE
+    (e.g. ["APP_URL=https://staging.example.com"]).
+    """
+    environment: [String!]! = [],
+    """
+    Secrets set in the test containers as environment variables, such as
+    E2E_USER_<NAME>_PASSWORD, E2E_SECRET_<NAME> or an integration's API key.
+    An env://NAME secret is set as NAME; others take their name from
+    `secretNames` (e.g. ["env://E2E_USER_ADMIN_PASSWORD"]).
+    """
+    secrets: [Secret!]! = [],
+    """
+    Variable names for `secrets`, in the same order. Empty entries, or none,
+    take the name of the env:// variable.
+    """
+    secretNames: [String!]! = [],
+    """
+    Extra arguments passed to every `e2e run` (e.g. ["--workers", "4"]).
+    """
+    args: [String!]! = [],
+    """
+    Built-in e2e reporters every run uses in place of the config's (list, dot,
+    line, json, junit, markdown, ctrf). Empty (default) keeps the config's.
+    Reporter objects in the config, and the telemetry reporter, always run.
+    """
+    reporters: [String!]! = [],
+    """
+    Number of parallel shards each project's tests run in. Every shard uses
+    the same wired service, so its tests must tolerate running concurrently.
+    """
+    shards: Int! = 1,
+    """
+    The provider serving agent steps, exported as E2E_MODEL_PROVIDER: vercel,
+    openrouter, openai, anthropic, google, xai or openai-compatible. Used for
+    the `default` agent when the project's config gives it no model.
+    """
+    modelProvider: String! = "",
+    """
+    The provider's API key, exported as E2E_MODEL_API_KEY (and as the
+    provider's own variable, such as AI_GATEWAY_API_KEY, when that is unset).
+    """
+    modelApiKey: Secret,
+    """
+    The model id, exported as E2E_MODEL. Empty uses the provider's default
+    (vercel and openrouter only).
+    """
+    model: String! = "",
+    """
+    The base URL of an openai-compatible provider, exported as
+    E2E_MODEL_ENDPOINT.
+    """
+    modelEndpoint: String! = "",
+  ) {
+    self.baseCtr = baseCtr
+    self.service = service
+    self.serviceHostname = serviceHostname
+    self.baseImageAddress = baseImageAddress
+    self.packageManager = packageManager
+    self.installFlags = installFlags
+    self.installInclude = installInclude
+    self.beforeInstall = beforeInstall
+    self.setup = setup
+    self.browsers = browsers
+    self.targets = targets
+    self.environment = environment
+    self.secrets = secrets
+    self.secretNames = secretNames
+    self.args = args
+    self.reporters = reporters
+    self.shards = shards
+    self.modelProvider = modelProvider
+    self.modelApiKey = modelApiKey
+    self.model = model
+    self.modelEndpoint = modelEndpoint
+    self
+  }
+
+  """
+  e2e projects at or below the working directory, keyed by config directory.
+  """
+  projects(ws: Workspace!): E2eProjects! {
+    # One findRoots walk answers this, so listing never runs a container.
+    let found = ws
+      .findRoots(markers: configNames, exclude: ["**/node_modules", "**/.*"])
+      .map { p => rootPath(ws.cwd, p) }
+      .uniq
+    E2eProjects(paths: sorted(found), tool: self)
+  }
+
+  """
+  The e2e project containing a workspace path.
+  """
+  project(
+    ws: Workspace!,
+    """
+    A directory at or below the project's e2e.config, relative to the
+    working directory (absolute paths resolve from the workspace root).
+    """
+    path: String!,
+  ): E2eProject! {
+    let from = wsPath(rootPath(ws.cwd, path))
+    # The nearest config at or above the path wins, whatever its extension.
+    let empty: [String!]! = []
+    let dirs = configNames.reduce(empty) { acc, name =>
+      let found = ws.findUp(name, from: from)
+      if (found == null) { acc } else { acc + [dirOf(found)] }
+    }
+    let nearest = dirs.reduce("") { best, dir =>
+      if (best == "" or depth(dir) > depth(best)) { dir } else { best }
+    }
+    if (nearest == "") {
+      raise "no e2e.config.* found at or above " + path
+    }
+    projectAt(nearest)
+  }
+
+  let projectAt(path: String!): E2eProject! {
+    E2eProject(path: path, tool: self)
+  }
+
+  # The reporter and model packages, installed with their runtime
+  # dependencies only, and the helpers a run uses. Built in a pinned image, so
+  # it does not depend on the project's container.
+  let library: Directory! {
+    let node = container.from(toolImage).withMountedCache("/root/.npm", cacheVolume("e2e-library-npm"))
+    let installed = ["reporter", "model"].reduce(directory) { acc, name =>
+      acc.withDirectory(
+        name,
+        node
+          .withDirectory(
+            "/lib",
+            currentModule.source.directory(name).filter(exclude: ["node_modules"]),
+          )
+          .withWorkdir("/lib")
+          .withExec(["npm", "ci", "--omit=dev", "--no-audit", "--no-fund"])
+          .directory("/lib"),
+      )
+    }
+    installed.withDirectory(
+      "helpers",
+      currentModule.source.directory("helpers").filter(exclude: ["indexer.mjs"]),
+    )
+  }
+
+  # The indexer, kept out of library so changing it doesn't re-run the tests.
+  let indexerScript: File! {
+    currentModule.source.file("helpers/indexer.mjs")
+  }
+
+  # The wired service's exposed ports.
+  let servicePorts: [String!]! {
+    let svc = service
+    if (svc == null) {
+      return []
+    }
+    let ports = svc.ports.{{port}}.map { p => toString(p.port) }
+    if (ports.length == 0) {
+      raise "the wired service exposes no port"
+    }
+    ports
+  }
+}
+
+"""
+e2e projects in a workspace, keyed by config directory.
+"""
+type E2eProjects @collection {
+  """
+  Directories holding an e2e.config, relative to the workspace root.
+  """
+  paths: [String!]! @keys
+
+  """
+  Settings every project runs with.
+  """
+  let tool: E2e!
+
+  """
+  The e2e project whose config is in path.
+  """
+  project(path: String!): E2eProject! @get {
+    tool.projectAt(path)
+  }
+
+  """
+  Run e2e tests in the selected projects.
+  """
+  test(ws: Workspace!): Void {
+    # A selection over a list evaluates its elements concurrently, so every
+    # project (and each project's shards) runs in parallel.
+    let failures = paths.map { p => project(p) }.{{path, failure: testFailure(ws)}}
+      .filter { result => result.failure != null }
+    if (failures.length > 0) {
+      raise "e2e failed:\n" + failures.map { result =>
+        "- " + result.path + ": " + (result.failure ?? "")
+      }.join("\n")
+    }
+    null
+  }
+}
+
+"""
+A target of an e2e project, as its config evaluates in the test container.
+"""
+type E2eTarget {
+  """
+  The target's name: what --target takes.
+  """
+  name: String!
+
+  """
+  The engine driving it; empty for a target without one.
+  """
+  engine: String!
+
+  """
+  Why the module leaves it out, empty when it runs.
+  """
+  skipped: String!
+
+  """
+  The loopback port its app is expected on, 0 when it has none.
+  """
+  port: Int!
+
+  """
+  What serves its app: "service" (the wired one), "command" (the config's
+  app.command), "remote" (a deployed URL), "unserved" (a local URL nothing in
+  the container serves) or "none" (it has no URL).
+  """
+  app: String!
+}
+
+"""
+An e2e project: a directory holding an e2e.config.
+"""
+type E2eProject {
+  """
+  Directory holding the e2e.config, relative to the workspace root.
+  """
+  path: String!
+
+  """
+  Settings this project runs with.
+  """
+  let tool: E2e!
+
+  # The parent of a workspace path, or null at the root.
+  let parentOf(dir: String!): String {
+    if (dir == ".") { null } else { dirOf("/" + dir) }
+  }
+
+  # The directory of the nearest file named name at or above from, or null.
+  let nearest(ws: Workspace!, name: String!, from: String!): String {
+    let found = ws.findUp(name, from: wsPath(from))
+    if (found == null) { null } else { dirOf(found) }
+  }
+
+  # A workspace file's text, or "" when it can't be read.
+  let text(ws: Workspace!, file: String!): String! {
+    { ws.file(wsPath(file)).contents } rescue {
+      err: Error => ""
+    }
+  }
+
+  # A file's workspace path, from its directory and name.
+  let fileIn(dir: String!, name: String!): String! {
+    if (dir == ".") { name } else { dir + "/" + name }
+  }
+
+  # The nearest directory at or above from whose package.json matches
+  # pattern, or null.
+  let packageJsonMatching(ws: Workspace!, from: String!, pattern: String!): String {
+    let dir = nearest(ws, "package.json", from)
+    if (dir == null) {
+      return null
+    }
+    if (text(ws, fileIn(dir, "package.json")).containsMatch(Regexp(pattern))) {
+      return dir
+    }
+    let up = parentOf(dir)
+    if (up == null) { null } else { packageJsonMatching(ws, up, pattern) }
+  }
+
+  # The deeper of two optional workspace paths on one ancestor chain.
+  let deeper(a: String, b: String): String {
+    if (a == null) { b } else if (b == null) { a } else if (depth(a) >= depth(b)) { a } else { b }
+  }
+
+  # The lockfiles an install root may hold, most specific first.
+  let lockfiles: [String!]! {
+    ["pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "package-lock.json", "npm-shrinkwrap.json"]
+  }
+
+  # Whether a file exists directly in a workspace directory.
+  let hasFile(ws: Workspace!, dir: String!, name: String!): Boolean! {
+    nearest(ws, name, dir) == dir
+  }
+
+  """
+  Where dependencies are installed, relative to the workspace root: the
+  nearest workspace root at or above the project (pnpm-workspace.yaml, or a
+  package.json with "workspaces"), else the nearest lockfile, else the
+  nearest package.json.
+  """
+  installDir(ws: Workspace!): String! {
+    let workspaceRoot = deeper(
+      nearest(ws, "pnpm-workspace.yaml", path),
+      packageJsonMatching(ws, path, `"workspaces"\s*:`),
+    )
+    if (workspaceRoot != null) {
+      return workspaceRoot
+    }
+    let locks = lockfiles.map { name => nearest(ws, name, path) ?? "" }.filter { dir => dir != "" }
+    let lockDir = locks.reduce(locks[0] ?? "") { acc, dir => if (depth(dir) > depth(acc)) { dir } else { acc } }
+    if (lockDir != "") {
+      return lockDir
+    }
+    let pkg = nearest(ws, "package.json", path)
+    if (pkg == null) {
+      raise "no package.json at or above " + path + ": e2e must be a dependency of the project"
+    }
+    pkg
+  }
+
+  # The package manager pinned in the install root's package.json, as
+  # {name, version}; both empty when there is none.
+  let pinnedManager(ws: Workspace!): {{name: String!, version: String!}}! {
+    let pin = text(ws, fileIn(installDir(ws), "package.json"))
+      .match(`"packageManager"\s*:\s*"(npm|pnpm|yarn|bun)@([0-9][0-9A-Za-z.-]*)`)
+    if (pin == null) {
+      {{name: "", version: ""}}
+    } else {
+      {{name: pin.captures[0] ?? "", version: pin.captures[1] ?? ""}}
+    }
+  }
+
+  """
+  The package manager dependencies are installed with: the packageManager
+  setting, else the install root's package.json "packageManager" field, else
+  its lockfile (npm when there is none).
+  """
+  packageManager(ws: Workspace!): String! {
+    if (tool.packageManager != "") {
+      return tool.packageManager
+    }
+    let pinned = pinnedManager(ws).name
+    if (pinned != "") {
+      return pinned
+    }
+    let root = installDir(ws)
+    if (hasFile(ws, root, "pnpm-lock.yaml") or hasFile(ws, root, "pnpm-workspace.yaml")) {
+      "pnpm"
+    } else if (hasFile(ws, root, "yarn.lock")) {
+      "yarn"
+    } else if (hasFile(ws, root, "bun.lock") or hasFile(ws, root, "bun.lockb")) {
+      "bun"
+    } else {
+      "npm"
+    }
+  }
+
+  """
+  The Node version tests run with: the nearest .nvmrc, .node-version,
+  .tool-versions or Volta pin at or above the project, else 24, which e2e's CI
+  templates use. Aliases such as lts/* read as 24.
+  """
+  nodeVersion(ws: Workspace!): String! {
+    let read(name: String!, pattern: String!): String! {
+      let dir = nearest(ws, name, path)
+      let m = if (dir == null) { null } else {
+        text(ws, fileIn(dir, name)).match(Regexp(pattern))
+      }
+      if (m == null) { "" } else { m.captures[0] ?? "" }
+    }
+    let version = `v?([0-9]+(?:\.[0-9]+){0,2})`
+    let found = [
+      read(".nvmrc", `^\s*` + version + `\s*$`),
+      read(".node-version", `^\s*` + version + `\s*$`),
+      read(".tool-versions", `(?m)^nodejs\s+` + version + `\s*$`),
+      read("package.json", `"volta"\s*:\s*\{[^}]*"node"\s*:\s*"` + version + `"`),
+    ].filter { v => v != "" }
+    found[0] ?? "24"
+  }
+
+  """
+  The image this project's tests run in: baseImageAddress when set, else
+  node:<nodeVersion>-bookworm.
+  """
+  imageAddress(ws: Workspace!): String! {
+    if (tool.baseImageAddress != "") {
+      tool.baseImageAddress
+    } else {
+      `docker.io/library/node:${nodeVersion(ws)}-bookworm`
+    }
+  }
+
+  """
+  The project's e2e.config, relative to the workspace root. As e2e does, a
+  TypeScript one wins over a JavaScript one.
+  """
+  configFile(ws: Workspace!): String! {
+    let name = configNames.filter { n => hasFile(ws, path, n) }[0]
+    if (name == null) {
+      raise "no e2e.config.* in " + path
+    }
+    fileIn(path, name)
+  }
+
+  # The last lines of command output, for error messages.
+  let tail(output: String!, count: Int!): String! {
+    output.replaceMatches(`\x1b\[[0-9;]*m`, with: "").trimSpace.split("\n").takeLast(count).join("\n")
+  }
+
+  # Whether an install may read any of the source: a package has an install
+  # script that is not just a git hook installer, or pnpm copies workspace
+  # packages into their dependents.
+  let installReadsSource(ws: Workspace!, root: String!): Boolean! {
+    let scripts = ws.search(
+      paths: [wsPath(root)],
+      globs: ["package.json", "!node_modules", "!.git"],
+      pattern: `"(?:preinstall|install|postinstall|prepare)"\s*:\s*"[^"]*"`,
+    ).{{matchedLines}}
+    scripts.any { hit =>
+      hit
+        .matchedLines
+        .matchAll(`"(?:preinstall|install|postinstall|prepare)"\s*:\s*"([^"]*)"`)
+        .any { m => (m.captures[0] ?? "").containsMatch(`^(?:husky|lefthook|simple-git-hooks|is-ci|\s|install|\|\||&&|true)*$`) == false }
+    } or text(ws, fileIn(root, "pnpm-workspace.yaml")).containsMatch(`(?m)^injectWorkspacePackages:\s*true`)
+  }
+
+  # Paths under root, relative to it, that an install copies or links beyond
+  # the manifests: file:, link: and portal: dependency targets, and workspace
+  # packages marked injected.
+  let copiedDirs(ws: Workspace!, root: String!): [String!]! {
+    let scope = [wsPath(root)]
+    let globs = ["package.json", "!node_modules", "!.git"]
+    let dirOfHit(file: String!): String! { dirOf("/" + file.trimPrefix("/").trimPrefix("./")) }
+    let empty: [String!]! = []
+    let local = ws
+      .search(paths: scope, globs: globs, pattern: `"(?:file|link|portal):[^"]+"`).{{filePath, matchedLines}}
+      .map { hit =>
+        hit.matchedLines.matchAll(`"(?:file|link|portal):([^"]+)"`).map { m =>
+          rootPath(dirOfHit(hit.filePath), m.captures[0] ?? ".")
+        }
+      }
+      .reduce(empty) { acc, list => acc + list }
+    let names = ws
+      .search(
+        paths: scope,
+        globs: globs,
+        pattern: `"[^"]+"\s*:\s*\{\s*"injected"\s*:\s*true`,
+        multiline: true,
+      ).{{matchedLines}}
+      .map { hit =>
+        hit.matchedLines.matchAll(`"([^"]+)"\s*:\s*\{\s*"injected"\s*:\s*true`).map { m => m.captures[0] ?? "" }
+      }
+      .reduce(empty) { acc, list => acc + list }
+    let injected = if (names.length == 0) {
+      empty
+    } else {
+      ws
+        .search(
+          paths: scope,
+          globs: globs,
+          pattern: `"name"\s*:\s*"(?:` + names.map { n => Regexp.escape(n) }.join("|") + `)"`,
+          filesOnly: true,
+        ).{{filePath}}
+        .map { hit => dirOfHit(hit.filePath) }
+    }
+    (local + injected).filter { dir => dir != root and under(root, dir) }.map { dir =>
+      relPath(
+        root,
+        dir,
+      )
+    }.uniq
+  }
+
+  # Only what the install reads, so source edits elsewhere don't re-run it:
+  # every package.json, lockfiles, workspace and package-manager config,
+  # patches, and installInclude. Without installInclude, the directories it
+  # copies too, or the whole source when it may read any of it.
+  let installInputs(ws: Workspace!, root: String!): Directory! {
+    let explicit = tool.installInclude.length > 0
+    if (explicit == false and installReadsSource(ws, root)) {
+      return ws.directory(wsPath(root), exclude: ["**/node_modules", ".git"], gitignore: true)
+    }
+    let extra = if (explicit) {
+      tool.installInclude
+    } else {
+      let copied = copiedDirs(ws, root)
+      copied + copied.map { dir => dir + "/**" }
+    }
+    ws.directory(
+      wsPath(root),
+      include: [
+        "**/package.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        ".pnpmfile.cjs",
+        "yarn.lock",
+        ".yarnrc",
+        ".yarnrc.yml",
+        ".yarn/releases/**",
+        ".yarn/plugins/**",
+        ".yarn/patches/**",
+        "bun.lock",
+        "bun.lockb",
+        "bunfig.toml",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "**/.npmrc",
+        "patches/**",
+      ] + extra,
+      exclude: ["**/node_modules"],
+    )
+  }
+
+  # A shell function running one of the project's own installed binaries,
+  # found in node_modules/.bin at or above the project, or through Yarn
+  # Plug'n'Play, and failing clearly when there is none.
+  let binFunction(
+    ws: Workspace!,
+    name: String!,
+    bin: String!,
+    dependency: String!,
+  ): String! {
+    let rootDir = appPath(installDir(ws))
+    [
+      `${name}() {`,
+      `  d="$PWD"`,
+      `  while :; do`,
+      `    if [ -x "$d/node_modules/.bin/${bin}" ]; then "$d/node_modules/.bin/${bin}" "$@"; return; fi`,
+      `    if [ "$d" = "${rootDir}" ] || [ "$d" = / ]; then break; fi`,
+      `    d=$(dirname "$d")`,
+      `  done`,
+      `  if [ -f "${rootDir}/.pnp.cjs" ]; then yarn run -B ${bin} "$@"; return; fi`,
+      `  echo "${dependency} is not installed: add it to the devDependencies of the project in ${path}" >&2`,
+      `  return 127`,
+      `}`,
+    ].join("\n")
+  }
+
+  # The install command: frozen to the lockfile where that takes a flag. With
+  # CI set, pnpm and Yarn freeze on their own.
+  let installCommand(ws: Workspace!, pm: String!): [String!]! {
+    let root = installDir(ws)
+    let locked = hasFile(ws, root, "package-lock.json") or hasFile(ws, root, "npm-shrinkwrap.json")
+    if (pm == "npm") {
+      ["npm", if (locked) { "ci" } else { "install" }]
+    } else if (pm == "bun") {
+      ["bun", "install"] + (
+        if (hasFile(ws, root, "bun.lock") or hasFile(
+          ws,
+          root,
+          "bun.lockb",
+        )) { ["--frozen-lockfile"] } else { [] }
+      )
+    } else if (pm == "pnpm") {
+      # pnpm 12 ignores npm_config_store_dir, so the store is a flag.
+      ["pnpm", "install", "--store-dir", "/root/.cache/pnpm-store"]
+    } else {
+      [pm, "install"]
+    }
+  }
+
+  # The container with the package manager and the project's dependencies.
+  let installed(ws: Workspace!): Container! {
+    let root = installDir(ws)
+    let pm = packageManager(ws)
+    let ctr = (tool.baseCtr ?? container.from(imageAddress(ws)))
+      .withMountedCache("/root/.cache/npm", cacheVolume("e2e-npm"))
+      .withEnvVariable("npm_config_cache", "/root/.cache/npm")
+      .withMountedCache("/root/.cache/pnpm-store", cacheVolume("e2e-pnpm-store"))
+      .withEnvVariable("npm_config_store_dir", "/root/.cache/pnpm-store")
+      # pnpm's own launcher downloads the pnpm version a project pins.
+      .withMountedCache("/root/.local/share/pnpm", cacheVolume("e2e-pnpm-home"))
+      # Concurrent yarn 1 installs corrupt a shared cache, so one at a time.
+      .withMountedCache("/root/.cache/yarn", cacheVolume("e2e-yarn"), sharing: CacheSharingMode.LOCKED)
+      .withEnvVariable("YARN_CACHE_FOLDER", "/root/.cache/yarn")
+      .withMountedCache("/root/.cache/bun", cacheVolume("e2e-bun"))
+      .withEnvVariable("BUN_INSTALL_CACHE_DIR", "/root/.cache/bun")
+      .withMountedCache("/root/.cache/corepack", cacheVolume("e2e-corepack"))
+      .withEnvVariable("COREPACK_HOME", "/root/.cache/corepack")
+      .withEnvVariable("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+      # e2e's CI mode: one retry, a read-only replay cache, no `.only`.
+      .withEnvVariable("CI", "true")
+      .withEnvVariable("E2E_TELEMETRY_DISABLED", "1")
+      .withEnvVariable("PLAYWRIGHT_BROWSERS_PATH", "/ms-playwright")
+      .withEnvVariable("HUSKY", "0")
+      .withEnvVariable("SKIP_INSTALL_SIMPLE_GIT_HOOKS", "1")
+    let withPm = if (pm == "yarn" or pm == "pnpm") {
+      # yarn and pnpm come from corepack, which honours the packageManager
+      # field. Images from node 25 on no longer ship corepack.
+      ctr.withExec([
+        "sh",
+        "-c",
+        "command -v corepack >/dev/null 2>&1 || npm install -g --force corepack; corepack enable",
+      ])
+    } else if (pm == "bun") {
+      let pinned = pinnedManager(ws)
+      let version = if (pinned.name == "bun") { pinned.version } else { "1" }
+      ctr.withFile(
+        "/usr/local/bin/bun",
+        container.from(`docker.io/oven/bun:${version}`).file("/usr/local/bin/bun"),
+      )
+    } else {
+      ctr
+    }
+    let prepared = tool.beforeInstall.reduce(
+      withPm.withDirectory(appPath(root), installInputs(ws, root)).withWorkdir(appPath(root)),
+    ) { acc, cmd =>
+      acc.withExec(["sh", "-c", cmd])
+    }
+    let command = installCommand(ws, pm) + tool.installFlags
+    let ran = prepared.withExec(command, expect: ReturnType.ANY)
+    if (ran.exitCode != 0) {
+      raise "install failed (" + command.join(" ") + ", exit " + toString(ran.exitCode) + "):\n"
+        + tail(ran.stdout + "\n" + ran.stderr, 15)
+    }
+    ran
+  }
+
+  # A container with dependencies, plus the workspace, the environment and
+  # the runtime library. Gitignored files stay out, as in a fresh checkout; a
+  # committed replay cache comes in.
+  let sourced(ws: Workspace!, ctr: Container!, setup: Boolean!): Container! {
+    let source = ctr
+      .withDirectory(
+        "/app",
+        ws.directory("/", exclude: ["**/node_modules", ".git"], gitignore: true),
+      )
+      .withWorkdir(appPath(path))
+    let withEnv = tool.environment.reduce(source) { acc, pair =>
+      let key = pair.replaceMatches(`(?s)=.*$`, with: "")
+      acc.withEnvVariable(key, pair.trimPrefix(key + "="))
+    }
+    let withSecrets = range(tool.secrets.length).reduce(withEnv) { acc, i =>
+      let secret = tool.secrets[i - 1]!
+      let given = tool.secretNames[i - 1] ?? ""
+      let name = if (given != "") {
+        given
+      } else if (secret.uri.hasPrefix("env://")) {
+        secret.uri.trimPrefix("env://")
+      } else {
+        raise "secret " + toString(i) + " is not an env:// one: give it a variable name in secretNames"
+      }
+      acc.withSecretVariable(name, secret)
+    }
+    let withModel = [
+      {{name: "E2E_MODEL_PROVIDER", value: tool.modelProvider}},
+      {{name: "E2E_MODEL", value: tool.model}},
+      {{name: "E2E_MODEL_ENDPOINT", value: tool.modelEndpoint}},
+      {{name: "DAGGER_E2E_SERVICE_PORTS", value: tool.servicePorts.join(",")}},
+      {{
+        name: "DAGGER_E2E_TARGETS",
+        value: if (tool.targets.length > 0) { "explicit" } else { "" }
+      }},
+    ].filter { v => v.value != "" }.reduce(withSecrets) { acc, v =>
+      acc.withEnvVariable(
+        v.name,
+        v.value,
+      )
+    }
+    let key = tool.modelApiKey
+    let withKey = if (key == null) { withModel } else {
+      withModel.withSecretVariable("E2E_MODEL_API_KEY", key)
+    }
+    let ready = if (setup) {
+      tool.setup.reduce(withKey) { acc, cmd => acc.withExec(["sh", "-c", cmd]) }
+    } else {
+      withKey
+    }
+    # Last, so a change to the library doesn't redo the setup.
+    let wrapper = wrapperConfig(ws)
+    let withLibrary = ready.withMountedDirectory(libraryDir, tool.library).withNewFile(
+      wrapper.name,
+      wrapper.contents,
+    )
+    if (tool.modelProvider == "") {
+      return withLibrary
+    }
+    # e2e makes model calls through its optional peer `ai`, resolved from its
+    # own install, which a project using the module's model need not have.
+    # /node_modules is the last directory Node searches from anywhere, so the
+    # model library's packages fill in only what the project lacks.
+    withLibrary.withMountedDirectory(
+      "/node_modules",
+      tool.library.directory("model/node_modules"),
+    )
+  }
+
+  # The config every run loads: the project's own, through config.mjs. It
+  # sits beside the project's because e2e takes the config file's directory as
+  # the project root.
+  let wrapperConfig(ws: Workspace!): {{name: String!, contents: String!}}! {
+    let config = configFile(ws).split("/").takeLast(1).join("")
+    let typed = config.hasSuffix("ts")
+    {{
+      name: if (typed) { "e2e.dagger.config.ts" } else { "e2e.dagger.config.mjs" },
+      contents: [
+        `import config from './${config}';`,
+        `import { withDagger } from '${libraryDir}/helpers/config.mjs';`,
+        ``,
+        `export default await withDagger(config);`,
+        ``,
+      ].join("\n")
+    }}
+  }
+
+  let targetFlags: [String!]! {
+    if (tool.targets.length == 0) { [] } else { ["--target", tool.targets.join(",")] }
+  }
+
+  # Loads the project's config in the container and asks e2e what it needs.
+  let probe(ws: Workspace!, setup: Boolean!): Container! {
+    let script = [
+      `o=${resultsDir}`,
+      `mkdir -p "$o"`,
+      binFunction(ws, "e2e", "e2e", "e2e"),
+      `DAGGER_E2E_INSPECT="$o/inspect.json" e2e doctor --json --config ${wrapperConfig(ws).name} "$@" >"$o/doctor.json" 2>"$o/doctor.log"`,
+      `code=$?`,
+      `node ${libraryDir}/helpers/detect.mjs "$o/inspect.json" "$o/doctor.json" "$code" >"$o/detect.json" && exit 0`,
+      `cat "$o/doctor.log" >&2`,
+      `exit 1`,
+    ].join("\n")
+    sourced(ws, installed(ws), setup).withExec(
+      ["sh", "-c", script, "e2e"] + targetFlags,
+      expect: ReturnType.ANY,
+    )
+  }
+
+  # What the project's evaluated config and e2e say it needs to run.
+  let detection(ws: Workspace!): {{cacheDir: String!, browsers: [String!]!, targets: [{{name: String!, engine: String!, skipped: String!, port: Int!, app: String!}}!]!}}! {
+    # A config rarely needs what the setup builds, which takes long to redo.
+    let first = probe(ws, false)
+    let ran = if (first.exitCode != 0 and tool.setup.length > 0) { probe(ws, true) } else { first }
+    if (ran.exitCode != 0) {
+      raise "the e2e config of " + path + " does not load:\n" + tail(
+        ran.stderr,
+        15,
+      )
+    }
+    JSON.decode(ran.file(resultsDir + "/detect.json").contents) :: {{cacheDir: String!, browsers: [String!]!, targets: [{{name: String!, engine: String!, skipped: String!, port: Int!, app: String!}}!]!}}!
+  }
+
+  """
+  The project's targets as its config evaluates in the test container: which
+  the module runs, and what serves the app of each.
+  """
+  targets(ws: Workspace!): [E2eTarget!]! {
+    detection(ws).targets.map { t =>
+      E2eTarget(
+        name: t.name,
+        engine: t.engine,
+        skipped: t.skipped,
+        port: t.port,
+        app: t.app,
+      )
+    }
+  }
+
+  """
+  The browsers installed for the project: the browsers setting, else those
+  e2e says its targets need.
+  """
+  browsers(ws: Workspace!): [String!]! {
+    if (tool.browsers.length > 0) { tool.browsers } else { detection(ws).browsers }
+  }
+
+  """
+  The test container: dependencies, browsers, workspace and settings in
+  place, setup done, and the config every run loads.
+  """
+  base(ws: Workspace!): Container! {
+    let names = browsers(ws)
+    let ctr = installed(ws)
+    # Browsers install before the source, so source edits keep them.
+    let withBrowsers = if (names.length == 0) {
+      ctr
+    } else {
+      ctr
+        .withWorkdir(appPath(path))
+        .withExec([
+          "sh",
+          "-c",
+          binFunction(ws, "e2e_web", "e2e-web", "@e2e-dev/web") + "\ne2e_web install --with-deps \"$@\"",
+          "e2e-web",
+        ] + names)
+    }
+    sourced(ws, withBrowsers, true)
+  }
+
+  """
+  `e2e doctor` in the test container: whether the config loads, the browsers
+  are installed, and the model is configured.
+  """
+  doctor(ws: Workspace!): String! {
+    let script = binFunction(ws, "e2e", "e2e", "e2e") + "\ne2e doctor --config " + wrapperConfig(ws).name + " \"$@\""
+    base(ws).withExec(["sh", "-c", script, "e2e"] + targetFlags, expect: ReturnType.ANY).combinedOutput
+  }
+
+  # The container for one run. It never fails on e2e's exit status: the
+  # indexer reads the status along with the report. e2e's output is kept in
+  # resultsDir, along with its exit status and output directory. Selected
+  # files and flags come in as "$@", so they are never re-parsed by the shell.
+  let runContainer(
+    ws: Workspace!,
+    ctr: Container!,
+    run: E2eRun!,
+    flags: [String!]!,
+  ): Container! {
+    let detected = detection(ws).targets
+    let svc = tool.service
+    let notices = detected.filter { t => t.skipped != "" }.map { t =>
+      `dagger: target ${t.name} is left out: it ${t.skipped}`
+    } + detected.filter { t => t.skipped == "" and t.app == "unserved" }.map { t =>
+      `dagger: nothing in the container serves target ${t.name} on port ${toString(t.port)}: wire a service, or give it an app.command`
+    }
+    let appPorts = detected.filter { t => t.skipped == "" and t.port > 0 }.map { t => toString(t.port) }.uniq
+    let proxy = if (svc == null) {
+      ""
+    } else {
+      [
+        `node ${libraryDir}/helpers/loopback.mjs "$o/loopback.ready" ${tool.serviceHostname} ${tool.servicePorts.join(",")} "${appPorts.join(",")}" &`,
+        `while [ ! -f "$o/loopback.ready" ]; do sleep 0.1; done`,
+      ].join("\n")
+    }
+    let script = [
+      `o=${resultsDir}`,
+      `mkdir -p "$o"`,
+      proxy,
+      notices.map { n => `echo '${n.replace("'", "")}'` }.join("\n"),
+      binFunction(ws, "e2e", "e2e", "e2e"),
+      # e2e refuses an output directory outside the project, so the run
+      # writes inside it and the output moves to resultsDir afterwards.
+      `rm -rf .dagger-e2e`,
+      `{ e2e run --config ${wrapperConfig(ws).name} --output .dagger-e2e "$@"; echo $? >"$o/exit"; } 2>&1 | tee "$o/log"`,
+      `if [ -d .dagger-e2e ]; then mv .dagger-e2e "$o/output"; fi`,
+      `exit "$(cat "$o/exit")"`,
+    ].join("\n")
+    let reporterFlag = if (tool.reporters.length == 0) { [] :: [String!]! } else { ["--reporter", tool.reporters.join(",")] }
+    let shardFlag = if (run.shard == "") { [] :: [String!]! } else { ["--shard", run.shard, "--pass-with-no-tests"] }
+    let bound = if (svc == null) { ctr } else {
+      ctr.withServiceBinding(tool.serviceHostname, svc)
+    }
+    # args go last, so they win.
+    bound.withExec(
+      ["sh", "-c", script, "e2e"] + run.files + reporterFlag + shardFlag + targetFlags + flags + tool.args,
+      expect: ReturnType.ANY,
+    )
+  }
+
+  # One run per shard: e2e runs the whole project with its own config.
+  let wholeRuns: [E2eRun!]! {
+    let n = tool.shards
+    if (n <= 1) {
+      [E2eRun(files: [], shard: "")]
+    } else {
+      range(n).map { i => E2eRun(files: [], shard: `${i}/${n}`) }
+    }
+  }
+
+  """
+  The containers `test` starts: one, or one per shard.
+  """
+  runs: [E2eRun!]! {
+    wholeRuns
+  }
+
+  # The runs for a selection of files, in key order: the whole project when
+  # nothing was selected out, else the files split into at most `shards`
+  # groups. Depends only on the selection, so every check of the project plans
+  # the same runs.
+  let plannedRuns(files: [String!]!, narrowed: Boolean!): [E2eRun!]! {
+    if (narrowed == false) {
+      return wholeRuns
+    }
+    splitInto(files, tool.shards).map { group => E2eRun(files: group, shard: "") }
+  }
+
+  """
+  One shared run of the selected test files, and the result of each.
+
+  Every test-file check of the project calls this with the same selection,
+  so the runs and the indexer step are the same operations in each, and the
+  engine runs them once. Nothing here depends on which check is asking.
+  """
+  let runTests(ws: Workspace!, files: [String!]!, narrowed: Boolean!): E2eResults! {
+    let keys = if (inOrder(files)) { files } else { sorted(files) }
+    let runs = plannedRuns(keys, narrowed)
+    let ctr = base(ws)
+    let dirs = range(runs.length).map { i => "/in/" + toString(i) }
+    let inputs = range(runs.length).reduce(
+      container
+        .from(toolImage)
+        .withFile("/indexer/indexer.mjs", tool.indexerScript)
+        .withNewFile(
+          "/in/selection.json",
+          JSON.encode({{
+            project: path,
+            files: keys,
+            runs: dirs
+          }}),
+        ),
+    ) { acc, i =>
+      acc.withDirectory(
+        "/in/" + toString(i),
+        runContainer(ws, ctr, runs[i - 1]!, []).directory(resultsDir),
+      )
+    }
+    let indexed = inputs.withExec(["node", "/indexer/indexer.mjs", "/in/selection.json", "/out"])
+    E2eResults(results: indexed.directory("/out"), keys: keys, project: self)
+  }
+
+  """
+  Run this project's tests, in `shards` containers. A plain function: the
+  checks are per test file.
+  """
+  test(ws: Workspace!): Void {
+    runTests(ws, testFiles(ws), false).assertAllPassed
+  }
+
+  # Error message from running this project's tests, or null when they pass.
+  let testFailure(ws: Workspace!): String {
+    { test(ws); null } rescue {
+      err: Error => err.message
+    }
+  }
+
+  """
+  The output directory of running this project's tests, tolerating failures:
+  report.json, the files its reporters write, and each test's results (trace
+  pages, screenshots, videos). The same runs as `test` and as checks of every
+  file; shards are merged with `e2e merge-reports`.
+  """
+  report(ws: Workspace!): Directory! {
+    let ctr = base(ws)
+    let outputs = wholeRuns.map { run => runContainer(ws, ctr, run, []).directory(resultsDir) }
+    if (outputs.length == 1) {
+      return outputs[0]!.directory("output")
+    }
+    let withShards = range(outputs.length).reduce(ctr) { acc, i =>
+      acc.withDirectory(".dagger-e2e/shard-" + toString(i), outputs[i - 1]!.directory("output"))
+    }
+    # Merging takes only the reporters that write a file.
+    let written = tool.reporters.filter { r => ["junit", "markdown", "ctrf"].contains(r) }
+    let reporterFlag = if (written.length == 0) { [] :: [String!]! } else { ["--reporter", written.join(",")] }
+    let merged = withShards.withExec(
+      [
+        "sh",
+        "-c",
+        binFunction(ws, "e2e", "e2e", "e2e")
+          + "\ne2e merge-reports .dagger-e2e/shard-* --config " + wrapperConfig(ws).name + " --output .dagger-e2e/merged \"$@\"",
+
+        "e2e",
+      ] + reporterFlag,
+      expect: ReturnType.ANY,
+    )
+    # Its exit status is the tests', so only a missing report is a failure.
+    if (merged.directory(".dagger-e2e").entries.contains("merged/") == false) {
+      raise "e2e merge-reports failed (exit " + toString(merged.exitCode) + "):\n" + tail(
+        merged.combinedOutput,
+        15,
+      )
+    }
+    merged.directory(".dagger-e2e/merged")
+  }
+
+  # A whole run that must pass, for the functions that return what it wrote.
+  let writingRun(ws: Workspace!, ctr: Container!, flags: [String!]!): Container! {
+    let ran = runContainer(ws, ctr, E2eRun(files: [], shard: ""), flags)
+    if (ran.exitCode != 0) {
+      raise "e2e run failed (exit " + toString(ran.exitCode) + "):\n" + tail(
+        ran.stdout,
+        40,
+      )
+    }
+    ran
+  }
+
+  """
+  Write the stored screenshots `toHaveScreenshot` finds missing or different,
+  for the Linux the checks run on.
+  """
+  updateSnapshots(ws: Workspace!): Changeset! {
+    let ran = writingRun(ws, base(ws), ["--update-snapshots"])
+    let written = ran.directory(appPath(path)).filter(
+      include: ["**/*-snapshots/**"],
+      exclude: ["**/node_modules"],
+    )
+    ws.withDirectory(wsPath(path), written).changes(ws)
+  }
+
+  """
+  Record agent steps into the replay cache, calling the model for those that
+  have no recording, so that checks replay them. Commit the result, which
+  needs the cache directory out of .gitignore.
+  """
+  recordCache(ws: Workspace!): Changeset! {
+    # Outside CI mode the cache records; a retry never does.
+    let ran = writingRun(ws, base(ws).withoutEnvVariable("CI"), ["--retries", "0"])
+    let dir = rootPath(path, detection(ws).cacheDir)
+    ws.withDirectory(wsPath(dir), ran.directory(appPath(dir))).changes(ws)
+  }
+
+  """
+  Test files in this project, keyed by project-relative path.
+  """
+  tests(ws: Workspace!): E2eTestFiles! {
+    E2eTestFiles(files: testFiles(ws), project: self)
+  }
+
+  # Test files come from one ripgrep search of the project, filtered by the
+  # config's `tests`, so listing runs no container. When the config's text
+  # does not settle `tests`, e2e lists them in the project's container.
+  # Search lists only files with content. Keys are byte-ordered, so they are
+  # stable.
+  let testFiles(ws: Workspace!): [String!]! {
+    let globs = staticTests(text(ws, configFile(ws)))
+    if (globs == null) {
+      return sorted(listedFiles(ws).uniq)
+    }
+    let names = globs.filter { g => g.hasPrefix("!") == false }.map { g =>
+      (g.split("/").takeLast(1)[0] ?? "*").replace("**", "*")
+    }.uniq
+    let found = ws
+      .search(
+        paths: [wsPath(path)],
+        globs: names + ["!node_modules", "!.git"],
+        pattern: "",
+        filesOnly: true,
+        skipIgnored: true,
+      ).{{filePath}}
+      .map { result => relPath(path, result.filePath.trimPrefix("/").trimPrefix("./")) }
+    sorted(found.filter { file => isTest(globs, file) }.uniq)
+  }
+
+  # The test files e2e itself selects.
+  let listedFiles(ws: Workspace!): [String!]! {
+    let script = [
+      binFunction(ws, "e2e", "e2e", "e2e"),
+      `e2e list --reporter json --pass-with-no-tests --config ${wrapperConfig(ws).name} "$@" >/tmp/list.json`,
+    ].join("\n")
+    let ran = sourced(ws, installed(ws), true).withExec(
+      ["sh", "-c", script, "e2e"] + targetFlags,
+      expect: ReturnType.ANY,
+    )
+    if (ran.exitCode != 0) {
+      raise "e2e list failed in " + path + " (exit " + toString(ran.exitCode) + "):\n" + tail(
+        ran.stderr,
+        15,
+      )
+    }
+    let listed = JSON.decode(ran.file("/tmp/list.json").contents) :: {{pairs: [{{file: String!}}!]!}}!
+    listed.pairs.map { pair => pair.file }
+  }
+}
+
+"""
+Test files in an e2e project, keyed by project-relative path.
+"""
+type E2eTestFiles @collection {
+  """
+  Test file paths, relative to the project directory.
+  """
+  files: [String!]! @keys
+
+  """
+  Test files selected in or out since the collection was discovered.
+  """
+  delta: CollectionDelta @delta
+
+  """
+  Whether the active selection removed test files from this collection. Without
+  a delta (a direct API call), the selection counts as narrowed: the safe
+  choice, which names every file.
+  """
+  narrowed: Boolean! { delta == null or delta!.removedKeys.length > 0 }
+
+  let project: E2eProject!
+
+  """
+  The test file at this project-relative path.
+  """
+  file(path: String!): E2eTestFile! @get {
+    E2eTestFile(path: path, project: project)
+  }
+
+  """
+  The containers a run of the selected files starts: the project's when
+  nothing is selected out, else the files split into up to `shards` groups.
+  """
+  runs: [E2eRun!]! {
+    project.plannedRuns(if (inOrder(files)) { files } else { sorted(files) }, narrowed)
+  }
+
+  """
+  Run the selected test files in one shared run, raising one error that lists
+  every failing file. A plain function: the checks are per test file.
+  """
+  test(ws: Workspace!): Void {
+    if (files.length > 0) {
+      project.runTests(ws, files, narrowed).assertAllPassed
+    }
+    null
+  }
+}
+
+"""
+An e2e test file.
+"""
+type E2eTestFile {
+  """
+  Test file path, relative to the project directory.
+  """
+  path: String!
+
+  let project: E2eProject!
+
+  """
+  Run this test file.
+
+  selection is the project's test files as the active selection filtered
+  them; the engine supplies it. Every selected file of the project calls the
+  same shared run with it, so e2e runs once per project, and this check
+  reads only its own file's result.
+  """
+  test(ws: Workspace!, selection: E2eTestFiles!): Void @check {
+    project.runTests(ws, selection.files, selection.narrowed).assertPassed(path)
+  }
+}
+
+"""
+One test container: a shard of a whole project, or a group of selected files.
+"""
+type E2eRun {
+  """
+  Test files this run is limited to, relative to the project. Empty for the
+  whole project or a shard of it.
+  """
+  files: [String!]!
+
+  """
+  The shard of the whole project this run covers ("1/2"), or empty.
+  """
+  shard: String!
+}
+
+# The result of each selected file of one shared run, as the indexer wrote
+# them: results/<rank> is empty when the file at that rank in keys passed,
+# else its failure. Each result is bounded, however large the run's output.
+type E2eResults {
+  let results: Directory!
+  let keys: [String!]!
+  let project: E2eProject!
+
+  # Where a test file is, relative to the workspace, for messages.
+  let where(file: String!): String! {
+    rootPath(project.path, file)
+  }
+
+  # Raise the failure recorded for one selected file.
+  let assertPassed(file: String!): Void {
+    if (keys.contains(file) == false) {
+      raise "e2e test file is outside the selection: " + where(file)
+    }
+    # Ranks count strictly smaller keys, in the byte order keys are sorted in.
+    let rank = keys.filter { key => key < file }.length
+    let failure = results.file(toString(rank)).contents
+    if (failure != "") {
+      raise "e2e tests in " + where(file) + ": " + failure
+    }
+    null
+  }
+
+  # Raise one error listing every selected file that failed, or, with no
+  # files to blame, the run's own failure.
+  let assertAllPassed: Void {
+    if (keys.length == 0) {
+      let failure = results.file("all").contents
+      if (failure != "") {
+        raise "e2e failed in " + project.path + ": " + failure
+      }
+      return null
+    }
+    let failures = range(keys.length)
+      .map { i =>
+        {{
+          key: keys[i - 1]!,
+          failure: results.file(toString(i - 1)).contents
+        }}
+      }
+      .filter { r => r.failure != "" }
+    if (failures.length > 0) {
+      raise "e2e failed in " + project.path + ":\n" + failures.map { r =>
+        "- " + r.key + ": " + r.failure
+      }.join("\n")
+    }
+    null
+  }
+}

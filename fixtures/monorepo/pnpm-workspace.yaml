@@ -1,0 +1,8 @@
+packages:
+  - apps/*/*
+  - packages/*
+minimumReleaseAgeExclude:
+  - '@e2e-dev/core@0.26.1'
+  - '@e2e-dev/mobile@0.13.1'
+  - '@e2e-dev/web@0.17.2'
+  - e2e@0.26.1

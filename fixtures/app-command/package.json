@@ -1,0 +1,6 @@
+{
+  "name": "fixture-app-command",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "@e2e-dev/web": "0.17.2", "e2e": "0.26.1" }
+}

@@ -1,0 +1,406 @@
+"""
+Checks for the e2e module, against the projects in fixtures/.
+"""
+type E2eDev {
+  let assert(condition: Boolean!, message: String!): Void {
+    if (condition == false) { raise message }
+    null
+  }
+
+  # What a check fails with, or "" when it passes. A check called through a
+  # dependency comes back as a Check that has not run.
+  let failure(check: Check!): String! {
+    if (check.pass) { "" } else { check.error.message ?? "failed" }
+  }
+
+  # The workspace with its working directory at the root, so keys and lookups
+  # don't depend on where `dagger check` was invoked.
+  let root(ws: Workspace!): Workspace! { ws.withWorkdir(".") }
+
+  # The app the fixtures test on 8080, and a fake model on 9999.
+  let server(ws: Workspace!): Service! {
+    container
+      .from("docker.io/library/node:24-alpine")
+      .withDirectory("/srv", ws.directory("/fixtures/server"))
+      .withExposedPort(8080)
+      .withExposedPort(9999)
+      .withEntrypoint(["sh", "-c", "node /srv/model.mjs & exec node /srv/server.mjs"])
+      .asService(useEntrypoint: true)
+  }
+
+  # A synthetic workspace holding one project in "p", from its config.
+  let synthetic(config: String!): Workspace! {
+    directory
+      .withNewFile("p/package.json", "{}")
+      .withNewFile("p/e2e.config.ts", config)
+      .withNewFile("p/tests/a.e2e.ts", "//\n")
+      .withNewFile("p/tests/deep/b.e2e.ts", "//\n")
+      .withNewFile("p/tests/wip/c.e2e.ts", "//\n")
+      .withNewFile("p/tests/.hidden/d.e2e.ts", "//\n")
+      .withNewFile("p/tests/node_modules/x/e.e2e.ts", "//\n")
+      .withNewFile("p/tests/helper.ts", "//\n")
+      .withNewFile("p/specs/f.spec.ts", "//\n")
+      .withNewFile("p/specs/ab.spec.ts", "//\n")
+      .asWorkspace
+  }
+
+  let keysOf(config: String!): String! {
+    let ws = synthetic(config)
+    e2E.projects(ws).get(key: "p").tests(ws).keys.join(",")
+  }
+
+  """
+  Test files are read from the text of a config, by e2e's own glob rules.
+  """
+  staticTestsCheck: Void @check {
+    let cases = [
+      {{
+        config: "export default { targets: [] } satisfies E2EConfig;",
+        keys: "tests/a.e2e.ts,tests/deep/b.e2e.ts,tests/wip/c.e2e.ts"
+      }},
+
+      {{
+        config: "export default defineConfig({ tests: ['tests/**/*.e2e.ts', '!tests/wip/**'] });",
+        keys: "tests/a.e2e.ts,tests/deep/b.e2e.ts"
+      }},
+
+      {{
+        config: "const c: E2EConfig = { tests: \"./specs/?.spec.ts\" };\nexport default c;",
+        keys: "specs/f.spec.ts"
+      }},
+
+      {{
+        config: "const globs = ['specs/*.spec.ts'] as const;\nexport default { tests: globs, };",
+        keys: "specs/ab.spec.ts,specs/f.spec.ts"
+      }},
+
+      {{
+        config: "export default { tests: ['tests/.hidden/*.ts'] };",
+        keys: "tests/.hidden/d.e2e.ts"
+      }},
+
+      {{
+        config: "export default { tests: 'tests/*' };",
+        keys: "tests/a.e2e.ts,tests/helper.ts"
+      }},
+
+      {{
+        config: "export default { tests: 'tests/deep/**' };",
+        keys: "tests/deep/b.e2e.ts"
+      }},
+
+      {{
+        config: "// tests: 'specs/**'\nexport default { /* tests: 'x' */ targets: [{ tests: 'specs/**' }] };",
+        keys: "tests/a.e2e.ts,tests/deep/b.e2e.ts,tests/wip/c.e2e.ts"
+      }},
+
+      {{
+        config: "const other = { tests: 'specs/**' };\nexport default { targets: [...more, other] };",
+        keys: "tests/a.e2e.ts,tests/deep/b.e2e.ts,tests/wip/c.e2e.ts"
+      }},
+    ]
+    cases.each { c =>
+      let keys = keysOf(c.config)
+      assert(keys == c.keys, "unexpected test files for " + c.config + ": " + keys)
+    }
+    null
+  }
+
+  """
+  A config whose text does not settle `tests` is never guessed at: e2e is
+  asked, which here fails since the project does not depend on it.
+  """
+  dynamicTestsCheck: Void @check {
+    [
+      "export default { ...base, targets: [] };",
+      "export default { tests: process.env.TESTS ?? 'tests/**/*.e2e.ts' };",
+      "export default { 'tests': 'specs/*.spec.ts' };",
+      "export default { ['te' + 'sts']: 'specs/*.spec.ts' };",
+      "export default { tests };",
+      "export default { tests: [...more, 'tests/*.ts'] };",
+      "const c = { targets: [] };\nc.tests = 'specs/*.spec.ts';\nexport default c;",
+      "export { default } from '../base.ts';",
+      "export default makeConfig();",
+    ].each { config =>
+      let keys = { keysOf(config) } rescue {
+        err: Error => "asked: " + err.message
+      }
+      assert(keys.hasPrefix("asked: "), "guessed the test files of " + config + ": " + keys)
+    }
+    null
+  }
+
+  """
+  Projects are found by their configs, and toolchains by the files that pin them.
+  """
+  discoveryCheck(ws: Workspace!): Void @check {
+    let w = root(ws)
+    let keys = e2E.projects(w).keys.filter { k => k.hasPrefix("fixtures/") }.join(",")
+    assert(
+      keys == "fixtures/agent,fixtures/app-command,fixtures/bun-js,fixtures/failures,fixtures/monorepo/apps/shop/e2e,fixtures/yarn-pnp",
+      "unexpected projects: " + keys,
+    )
+    let shop = e2E.project(w, "fixtures/monorepo/apps/shop/e2e/specs")
+    assert(shop.path == "fixtures/monorepo/apps/shop/e2e", "lookup missed the enclosing project: " + shop.path)
+    assert(shop.configFile(w).hasSuffix("e2e.config.mts"), "wrong config: " + shop.configFile(w))
+    assert(shop.installDir(w) == "fixtures/monorepo", "wrong install root: " + shop.installDir(w))
+    assert(shop.packageManager(w) == "pnpm", "wrong package manager: " + shop.packageManager(w))
+    assert(shop.imageAddress(w) == "docker.io/library/node:24-bookworm", "wrong image: " + shop.imageAddress(w))
+    assert(e2E.project(w, "fixtures/bun-js").packageManager(w) == "bun", "bun.lock not detected")
+    assert(e2E.project(w, "fixtures/yarn-pnp").packageManager(w) == "yarn", "yarn not detected")
+    assert(e2E.project(w, "fixtures/agent").packageManager(w) == "npm", "package-lock.json not detected")
+
+    let node(name: String!, contents: String!): String! {
+      let s = synthetic("export default {};").withNewFile("p/" + name, contents)
+      e2E.projects(s).get(key: "p").nodeVersion(s)
+    }
+    let versions = [
+      node(".nvmrc", "v22.22.3\n"),
+      node(".nvmrc", "lts/*\n"),
+      node(".node-version", "26\n"),
+      node(".tool-versions", "python 3.12\nnodejs 24.9.0\n"),
+      node("package.json", "{ \"volta\": { \"node\": \"24.8.1\" } }"),
+    ].join(" ")
+    assert(versions == "22.22.3 24 26 24.9.0 24.8.1", "unexpected Node versions: " + versions)
+
+    let missing = { e2E.project(w, ".").path } rescue {
+      err: Error => err.message
+    }
+    assert(missing.contains("no e2e.config"), "a missing project did not fail clearly: " + missing)
+    null
+  }
+
+  """
+  A project whose config starts its app on a free port needs no settings.
+  """
+  appCommandCheck(ws: Workspace!): Void @check {
+    let w = root(ws)
+    let project = e2E.projects(w).get(key: "fixtures/app-command")
+    assert(project.browsers(w).join(",") == "chromium", "unexpected browsers: " + project.browsers(w).join(","))
+    let targets = project.targets(w).{{name, app, port}}.map { t => `${t.name}:${t.app}:${toString(t.port)}` }.join(",")
+    assert(targets == "chromium:command:0", "unexpected targets: " + targets)
+    project.test(w)
+
+    # A file of a bracketed directory runs on its own, with the setup it needs.
+    let tests = project.tests(w)
+    let only = tests.subset(keys: ["tests/[id]/private.e2e.ts"])
+    let failed = failure(
+      tests.get(key: "tests/[id]/private.e2e.ts").test(w, selection: only),
+    )
+    assert(failed == "", "a single file failed: " + failed)
+    let outside = failure(
+      tests.get(key: "tests/home.e2e.ts").test(w, selection: only),
+    )
+    assert(outside.contains("outside the selection"), "a file outside the selection was not refused: " + outside)
+    null
+  }
+
+  """
+  Shards run the whole project between them, and their reports merge into one.
+  """
+  shardsCheck(ws: Workspace!): Void @check {
+    let w = root(ws)
+    let project = e2E(shards: 2, reporters: ["list", "junit"]).projects(w).get(key: "fixtures/app-command")
+    assert(project.runs.{{shard}}.map { r => r.shard }.join(",") == "1/2,2/2", "a whole run is not one run per shard")
+    project.test(w)
+    let report = project.report(w)
+    assert(report.entries.contains("junit.xml"), "no merged junit.xml: " + report.entries.join(","))
+    let merged = report.file("report.json").contents
+    ["shows its heading", "keeps the page open", "is signed in"].each { title =>
+      assert(merged.contains(title), "the merged report lacks " + title)
+    }
+    null
+  }
+
+  """
+  Each file's check reports its own failure, however it failed, and no other.
+  """
+  failuresCheck(ws: Workspace!): Void @check {
+    let w = root(ws)
+    let tests = e2E.projects(w).get(key: "fixtures/failures").tests(w)
+    let verdict(file: String!): String! {
+      failure(
+        tests.get(key: file).test(w, selection: tests),
+      )
+    }
+    let expectFailure(file: String!, parts: [String!]!): Void {
+      let got = verdict(file)
+      parts.each { part =>
+        assert(got.contains(part), file + " does not report " + part + ": " + got)
+      }
+      null
+    }
+    let passed = verdict("tests/passes.e2e.ts")
+    assert(passed == "", "the passing file failed: " + passed)
+    expectFailure("tests/fails.e2e.ts", ["has another title (failed)", "tests/fails.e2e.ts:6", "Something else"])
+    # A serial member's error is in its group's record.
+    expectFailure("tests/serial.e2e.ts", ["steps › first (failed)", "ASSERTION_FAILED", "Missing heading"])
+    expectFailure("tests/hook.e2e.ts", ["the beforeAll hook failed"])
+    expectFailure("tests/broken.setup.e2e.ts", ["sign in (failed)", "Not the login page"])
+    # Its only test was skipped, which must not read as a pass.
+    expectFailure("tests/depends.e2e.ts", ["not verified", "needs the session (setup-failed)"])
+    ["tests/fails.e2e.ts", "tests/serial.e2e.ts", "tests/depends.e2e.ts"].each { file =>
+      assert(verdict(file).contains("hook failed") == false, file + " reports another file's hook")
+    }
+
+    # On its own, a file still names the setup of another file it needed.
+    let alone = tests.subset(keys: ["tests/depends.e2e.ts"])
+    let got = failure(
+      tests.get(key: "tests/depends.e2e.ts").test(w, selection: alone),
+    )
+    assert(
+      got.contains("tests/broken.setup.e2e.ts") and got.contains("Not the login page"),
+      "the failed setup is not named: " + got,
+    )
+    null
+  }
+
+  """
+  In a pnpm workspace: tests only e2e can tell, two browsers, a target no
+  container can run, a secret, and a service in place of the app's command.
+  """
+  monorepoCheck(ws: Workspace!): Void @check {
+    let w = root(ws)
+    let key = "fixtures/monorepo/apps/shop/e2e"
+    let tool = e2E(
+      service: server(ws),
+      secrets: [setSecret("e2e-dev-admin", "correct-horse")],
+      secretNames: ["E2E_USER_ADMIN_PASSWORD"],
+    )
+    let project = tool.projects(w).get(key: key)
+    assert(
+      project.tests(w).keys.join(",") == "specs/home.spec.ts,specs/private.spec.ts",
+      "unexpected test files: " + project.tests(w).keys.join(","),
+    )
+    assert(project.browsers(w).join(",") == "chromium,firefox", "unexpected browsers: " + project.browsers(w).join(","))
+    let targets = project.targets(w).{{name, app, port, skipped}}.map { t =>
+      `${t.name}:${t.app}:${toString(t.port)}:${t.skipped}`
+    }.join(",")
+    assert(
+      targets == "chromium:service:3000:,firefox:service:3000:,ios:none:0:needs a local simulator or emulator",
+      "unexpected targets: " + targets,
+    )
+    project.test(w)
+
+    # Named targets run as named, without the rest.
+    let one = e2E(
+      service: server(ws),
+      secrets: [setSecret("e2e-dev-admin", "correct-horse")],
+      secretNames: ["E2E_USER_ADMIN_PASSWORD"],
+      targets: ["chromium"],
+    ).projects(w).get(key: key)
+    assert(one.browsers(w).join(",") == "chromium", "a narrowed run installs more: " + one.browsers(w).join(","))
+    one.test(w)
+
+    let without = {
+      e2E(service: server(ws)).projects(w).get(key: key).browsers(w).join(",")
+    } rescue {
+      err: Error => err.message
+    }
+    assert(without.contains("does not load") and without.contains("password"), "a missing secret did not fail clearly: " + without)
+    let unnamed = {
+      e2E(secrets: [setSecret("e2e-dev-x", "xxxxxx")]).projects(w).get(key: key).browsers(w).join(",")
+    } rescue {
+      err: Error => err.message
+    }
+    assert(unnamed.contains("secretNames"), "a nameless secret did not fail clearly: " + unnamed)
+    null
+  }
+
+  """
+  A JavaScript project installed with Bun.
+  """
+  bunCheck(ws: Workspace!): Void @check {
+    let w = root(ws)
+    e2E.projects(w).get(key: "fixtures/bun-js").test(w)
+  }
+
+  """
+  A Yarn Plug'n'Play project without an engine, so without a browser, calling
+  the wired service.
+  """
+  yarnPnpCheck(ws: Workspace!): Void @check {
+    let w = root(ws)
+    let project = e2E(service: server(ws), environment: ["API_URL=http://127.0.0.1:8080"]).projects(w).get(key: "fixtures/yarn-pnp")
+    assert(project.browsers(w).length == 0, "installs browsers: " + project.browsers(w).join(","))
+    project.test(w)
+  }
+
+  """
+  Recordings made without the module replay through it, with the app's command
+  and with a service in its place, and without a key.
+  """
+  replayCheck(ws: Workspace!): Void @check {
+    let w = root(ws)
+    let replayed(report: Directory!): Boolean! {
+      report.file("report.json").contents.containsMatch(`"mode":\s*"self-finalized"`)
+    }
+    let byCommand = e2E(modelProvider: "vercel", args: ["--strict-cache"]).projects(w).get(key: "fixtures/agent")
+    byCommand.test(w)
+    assert(replayed(byCommand.report(w)), "the recording did not replay against the app's command")
+    let byService = e2E(modelProvider: "vercel", args: ["--strict-cache"], service: server(ws)).projects(w).get(key: "fixtures/agent")
+    byService.test(w)
+    assert(replayed(byService.report(w)), "the recording did not replay against a wired service")
+    null
+  }
+
+  """
+  Recording writes the same entry a run without the module does, and it
+  replays.
+  """
+  recordCheck(ws: Workspace!): Void @check {
+    let w = root(ws)
+    let committed = w.directory("fixtures/agent/.e2e/cache").entries.join(",")
+    let empty = w.withoutDirectory("fixtures/agent/.e2e/cache")
+    let project = e2E(
+      service: server(ws),
+      modelProvider: "openai-compatible",
+      modelEndpoint: "http://127.0.0.1:9999/v1",
+      modelApiKey: setSecret("e2e-dev-model", "fixture-key"),
+      model: "fixture",
+    ).projects(empty).get(key: "fixtures/agent")
+    let changes = project.recordCache(empty)
+    assert(
+      changes.addedPaths.join(",").contains("fixtures/agent/.e2e/cache/" + committed),
+      "recorded " + changes.addedPaths.join(",") + " instead of " + committed,
+    )
+    assert(
+      changes.modifiedPaths.length == 0 and changes.removedPaths.length == 0,
+      "recording changed other files",
+    )
+    let recorded = empty.withChanges(changes)
+    e2E(modelProvider: "vercel", args: ["--strict-cache"]).projects(recorded).get(key: "fixtures/agent").test(recorded)
+  }
+
+  """
+  Stored screenshots are written for the checks' Linux, and then match.
+  """
+  snapshotsCheck(ws: Workspace!): Void @check {
+    let w = root(ws).withNewFile(
+      "fixtures/app-command/tests/shot.e2e.ts",
+      ```ts
+      import { test } from '@e2e-dev/web';
+      import { expect } from 'e2e';
+
+      test('looks right', async ({ app, screen }) => {
+        await app.open('/');
+        await expect(screen).toHaveScreenshot('home.png');
+      });
+      ```,
+    )
+    let project = e2E.projects(w).get(key: "fixtures/app-command")
+    let only = project.tests(w).subset(keys: ["tests/shot.e2e.ts"])
+    let missing = failure(
+      project.tests(w).get(key: "tests/shot.e2e.ts").test(w, selection: only),
+    )
+    assert(missing != "", "a missing screenshot passed")
+    let changes = project.updateSnapshots(w)
+    let added = changes.addedPaths.filter { p => p.hasSuffix(".png") }.join(",")
+    assert(
+      added == "fixtures/app-command/tests/shot.e2e.ts-snapshots/home-chromium-linux.png",
+      "unexpected screenshots: " + added,
+    )
+    let updated = w.withChanges(changes)
+    e2E.projects(updated).get(key: "fixtures/app-command").test(updated)
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "@dagger.io/e2e-model",
+  "description": "Builds the e2e agent model from E2E_MODEL_PROVIDER, E2E_MODEL_API_KEY and E2E_MODEL",
+  "private": true,
+  "type": "module",
+  "main": "./model.mjs",
+  "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.0",
+    "@ai-sdk/google": "^4.0.0",
+    "@ai-sdk/openai": "^4.0.0",
+    "@ai-sdk/openai-compatible": "^3.0.0",
+    "@ai-sdk/xai": "^5.0.0",
+    "@openrouter/ai-sdk-provider": "^3.0.0",
+    "ai": "^7.0.0"
+  }
+}
