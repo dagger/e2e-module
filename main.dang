@@ -752,7 +752,7 @@ type E2eProject {
   # A workspace file's text, or "" when it can't be read.
   let text(ws: Workspace!, file: String!): String! {
     { ws.file(wsPath(file)).contents } rescue {
-      err: Error => ""
+      err: Error! => ""
     }
   }
 
@@ -1417,7 +1417,7 @@ type E2eProject {
   # Error message from running this project's tests, or null when they pass.
   let testFailure(ws: Workspace!): String {
     { test(ws); null } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 

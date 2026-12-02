@@ -46,7 +46,7 @@ type E2eDev {
 
   let keysOf(config: String!): String! {
     let ws = synthetic(config)
-    e2E.projects(ws).get(key: "p").tests(ws).keys.join(",")
+    e2e.projects(ws).get(key: "p").tests(ws).keys.join(",")
   }
 
   """
@@ -123,7 +123,7 @@ type E2eDev {
       "export default makeConfig();",
     ].each { config =>
       let keys = { keysOf(config) } rescue {
-        err: Error => "asked: " + err.message
+        err: Error! => "asked: " + err.message
       }
       assert(keys.hasPrefix("asked: "), "guessed the test files of " + config + ": " + keys)
     }
@@ -135,24 +135,24 @@ type E2eDev {
   """
   discoveryCheck(ws: Workspace!): Void @check {
     let w = root(ws)
-    let keys = e2E.projects(w).keys.filter { k => k.hasPrefix("fixtures/") }.join(",")
+    let keys = e2e.projects(w).keys.filter { k => k.hasPrefix("fixtures/") }.join(",")
     assert(
       keys == "fixtures/agent,fixtures/app-command,fixtures/bun-js,fixtures/failures,fixtures/monorepo/apps/shop/e2e,fixtures/yarn-pnp",
       "unexpected projects: " + keys,
     )
-    let shop = e2E.project(w, "fixtures/monorepo/apps/shop/e2e/specs")
+    let shop = e2e.project(w, "fixtures/monorepo/apps/shop/e2e/specs")
     assert(shop.path == "fixtures/monorepo/apps/shop/e2e", "lookup missed the enclosing project: " + shop.path)
     assert(shop.configFile(w).hasSuffix("e2e.config.mts"), "wrong config: " + shop.configFile(w))
     assert(shop.installDir(w) == "fixtures/monorepo", "wrong install root: " + shop.installDir(w))
     assert(shop.packageManager(w) == "pnpm", "wrong package manager: " + shop.packageManager(w))
     assert(shop.imageAddress(w) == "docker.io/library/node:24-bookworm", "wrong image: " + shop.imageAddress(w))
-    assert(e2E.project(w, "fixtures/bun-js").packageManager(w) == "bun", "bun.lock not detected")
-    assert(e2E.project(w, "fixtures/yarn-pnp").packageManager(w) == "yarn", "yarn not detected")
-    assert(e2E.project(w, "fixtures/agent").packageManager(w) == "npm", "package-lock.json not detected")
+    assert(e2e.project(w, "fixtures/bun-js").packageManager(w) == "bun", "bun.lock not detected")
+    assert(e2e.project(w, "fixtures/yarn-pnp").packageManager(w) == "yarn", "yarn not detected")
+    assert(e2e.project(w, "fixtures/agent").packageManager(w) == "npm", "package-lock.json not detected")
 
     let node(name: String!, contents: String!): String! {
       let s = synthetic("export default {};").withNewFile("p/" + name, contents)
-      e2E.projects(s).get(key: "p").nodeVersion(s)
+      e2e.projects(s).get(key: "p").nodeVersion(s)
     }
     let versions = [
       node(".nvmrc", "v22.22.3\n"),
@@ -163,8 +163,8 @@ type E2eDev {
     ].join(" ")
     assert(versions == "22.22.3 24 26 24.9.0 24.8.1", "unexpected Node versions: " + versions)
 
-    let missing = { e2E.project(w, ".").path } rescue {
-      err: Error => err.message
+    let missing = { e2e.project(w, ".").path } rescue {
+      err: Error! => err.message
     }
     assert(missing.contains("no e2e.config"), "a missing project did not fail clearly: " + missing)
     null
@@ -175,7 +175,7 @@ type E2eDev {
   """
   appCommandCheck(ws: Workspace!): Void @check {
     let w = root(ws)
-    let project = e2E.projects(w).get(key: "fixtures/app-command")
+    let project = e2e.projects(w).get(key: "fixtures/app-command")
     assert(project.browsers(w).join(",") == "chromium", "unexpected browsers: " + project.browsers(w).join(","))
     let targets = project.targets(w).{{name, app, port}}.map { t => `${t.name}:${t.app}:${toString(t.port)}` }.join(",")
     assert(targets == "chromium:command:0", "unexpected targets: " + targets)
@@ -200,7 +200,7 @@ type E2eDev {
   """
   shardsCheck(ws: Workspace!): Void @check {
     let w = root(ws)
-    let project = e2E(shards: 2, reporters: ["list", "junit"]).projects(w).get(key: "fixtures/app-command")
+    let project = e2e(shards: 2, reporters: ["list", "junit"]).projects(w).get(key: "fixtures/app-command")
     assert(project.runs.{{shard}}.map { r => r.shard }.join(",") == "1/2,2/2", "a whole run is not one run per shard")
     project.test(w)
     let report = project.report(w)
@@ -217,7 +217,7 @@ type E2eDev {
   """
   failuresCheck(ws: Workspace!): Void @check {
     let w = root(ws)
-    let tests = e2E.projects(w).get(key: "fixtures/failures").tests(w)
+    let tests = e2e.projects(w).get(key: "fixtures/failures").tests(w)
     let verdict(file: String!): String! {
       failure(
         tests.get(key: file).test(w, selection: tests),
@@ -262,7 +262,7 @@ type E2eDev {
   monorepoCheck(ws: Workspace!): Void @check {
     let w = root(ws)
     let key = "fixtures/monorepo/apps/shop/e2e"
-    let tool = e2E(
+    let tool = e2e(
       service: server(ws),
       secrets: [setSecret("e2e-dev-admin", "correct-horse")],
       secretNames: ["E2E_USER_ADMIN_PASSWORD"],
@@ -283,7 +283,7 @@ type E2eDev {
     project.test(w)
 
     # Named targets run as named, without the rest.
-    let one = e2E(
+    let one = e2e(
       service: server(ws),
       secrets: [setSecret("e2e-dev-admin", "correct-horse")],
       secretNames: ["E2E_USER_ADMIN_PASSWORD"],
@@ -293,15 +293,15 @@ type E2eDev {
     one.test(w)
 
     let without = {
-      e2E(service: server(ws)).projects(w).get(key: key).browsers(w).join(",")
+      e2e(service: server(ws)).projects(w).get(key: key).browsers(w).join(",")
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
     assert(without.contains("does not load") and without.contains("password"), "a missing secret did not fail clearly: " + without)
     let unnamed = {
-      e2E(secrets: [setSecret("e2e-dev-x", "xxxxxx")]).projects(w).get(key: key).browsers(w).join(",")
+      e2e(secrets: [setSecret("e2e-dev-x", "xxxxxx")]).projects(w).get(key: key).browsers(w).join(",")
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
     assert(unnamed.contains("secretNames"), "a nameless secret did not fail clearly: " + unnamed)
     null
@@ -312,7 +312,7 @@ type E2eDev {
   """
   bunCheck(ws: Workspace!): Void @check {
     let w = root(ws)
-    e2E.projects(w).get(key: "fixtures/bun-js").test(w)
+    e2e.projects(w).get(key: "fixtures/bun-js").test(w)
   }
 
   """
@@ -321,7 +321,7 @@ type E2eDev {
   """
   yarnPnpCheck(ws: Workspace!): Void @check {
     let w = root(ws)
-    let project = e2E(service: server(ws), environment: ["API_URL=http://127.0.0.1:8080"]).projects(w).get(key: "fixtures/yarn-pnp")
+    let project = e2e(service: server(ws), environment: ["API_URL=http://127.0.0.1:8080"]).projects(w).get(key: "fixtures/yarn-pnp")
     assert(project.browsers(w).length == 0, "installs browsers: " + project.browsers(w).join(","))
     project.test(w)
   }
@@ -335,10 +335,10 @@ type E2eDev {
     let replayed(report: Directory!): Boolean! {
       report.file("report.json").contents.containsMatch(`"mode":\s*"self-finalized"`)
     }
-    let byCommand = e2E(modelProvider: "vercel", args: ["--strict-cache"]).projects(w).get(key: "fixtures/agent")
+    let byCommand = e2e(modelProvider: "vercel", args: ["--strict-cache"]).projects(w).get(key: "fixtures/agent")
     byCommand.test(w)
     assert(replayed(byCommand.report(w)), "the recording did not replay against the app's command")
-    let byService = e2E(modelProvider: "vercel", args: ["--strict-cache"], service: server(ws)).projects(w).get(key: "fixtures/agent")
+    let byService = e2e(modelProvider: "vercel", args: ["--strict-cache"], service: server(ws)).projects(w).get(key: "fixtures/agent")
     byService.test(w)
     assert(replayed(byService.report(w)), "the recording did not replay against a wired service")
     null
@@ -352,7 +352,7 @@ type E2eDev {
     let w = root(ws)
     let committed = w.directory("fixtures/agent/.e2e/cache").entries.join(",")
     let empty = w.withoutDirectory("fixtures/agent/.e2e/cache")
-    let project = e2E(
+    let project = e2e(
       service: server(ws),
       modelProvider: "openai-compatible",
       modelEndpoint: "http://127.0.0.1:9999/v1",
@@ -369,7 +369,7 @@ type E2eDev {
       "recording changed other files",
     )
     let recorded = empty.withChanges(changes)
-    e2E(modelProvider: "vercel", args: ["--strict-cache"]).projects(recorded).get(key: "fixtures/agent").test(recorded)
+    e2e(modelProvider: "vercel", args: ["--strict-cache"]).projects(recorded).get(key: "fixtures/agent").test(recorded)
   }
 
   """
@@ -388,7 +388,7 @@ type E2eDev {
       });
       ```,
     )
-    let project = e2E.projects(w).get(key: "fixtures/app-command")
+    let project = e2e.projects(w).get(key: "fixtures/app-command")
     let only = project.tests(w).subset(keys: ["tests/shot.e2e.ts"])
     let missing = failure(
       project.tests(w).get(key: "tests/shot.e2e.ts").test(w, selection: only),
@@ -401,6 +401,6 @@ type E2eDev {
       "unexpected screenshots: " + added,
     )
     let updated = w.withChanges(changes)
-    e2E.projects(updated).get(key: "fixtures/app-command").test(updated)
+    e2e.projects(updated).get(key: "fixtures/app-command").test(updated)
   }
 }

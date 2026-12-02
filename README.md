@@ -6,8 +6,8 @@ what it needs from your project: the config, the toolchain, the browsers and
 the test files. Every test file is a check, and every test shows up in the
 TUI and Dagger Cloud.
 
-Declares Dagger v1.0.0-beta.22 as its minimum; tested on v1.0.0-beta.28, with
-e2e 0.24.0 and 0.26.1.
+Requires Dagger v1.0.0-beta.30 or later. Tested on v1.0.0-beta.31, with e2e
+0.24.0 and 0.26.1.
 
 ## Usage
 
@@ -37,8 +37,6 @@ Other functions, on `dagger api call e2e project --path=apps/web`:
 | `update-snapshots` | Writes the stored screenshots for the Linux the checks run on. Returns a changeset. |
 | `record-cache` | Records agent steps into the replay cache. Returns a changeset. |
 | `base` | The test container. |
-
-From Dang and SDK code, Dagger spells this module's constructor `e2E`.
 
 ## What is detected
 
@@ -198,5 +196,6 @@ cannot run, and `--changed-since`.
 ## Development
 
 `dagger check` runs the module against `fixtures/`, with a fake model. Format
-with `dang fmt -w main.dang .dagger/modules/e2e-dev/main.dang`. Files under
+with `dang fmt -w main.dang .dagger/modules/e2e-dev/main.dang` (Dang v2.5 or
+later). Files under
 `fixtures/*/server.mjs` are copies of `fixtures/server/server.mjs`.

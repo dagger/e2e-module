@@ -1,5 +1,5 @@
 name = "e2e-dev"
-engineVersion = "v1.0.0-beta.22"
+engineVersion = "v1.0.0-beta.30"
 
 [runtime]
   source = "dang"
